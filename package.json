@@ -1,6 +1,6 @@
 {
   "name": "dsh-go-codex-switch",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "scripts": { "test": "node --test" },
   "private": false,
   "description": "Codex CLI provider/model/context switcher for DSH Go native UI (dsh-go & Codex CLI only).",
@@ -9,6 +9,7 @@
   "main": "lib/index.js",
   "files": [
     "lib/index.js",
+    "lib/ui.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
