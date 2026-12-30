@@ -1,0 +1,46 @@
+{
+  "name": "dsh-go-codex-switch",
+  "version": "1.0.0",
+  "private": false,
+  "description": "Codex CLI provider/model/context switcher for DSH Go native UI (dsh-go & Codex CLI only).",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "files": [
+    "lib/index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "dsh-go",
+    "codex",
+    "codex-cli"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "minApp": "2.3.3",
+    "title": { "zh": "Codex 通道切换", "en": "Codex Switch" },
+    "icon": "refresh",
+    "contributes": {
+      "composer.actions": [
+        { "id": "open-switcher", "label": { "zh": "切模型", "en": "Switch" }, "icon": "refresh", "backends": ["*"] }
+      ],
+      "composer.strip": [
+        { "id": "current-model", "icon": "model", "panel": "switcher", "backends": ["*"] }
+      ],
+      "panels": [
+        { "id": "switcher", "title": { "zh": "切换 Codex 模型", "en": "Switch model" }, "icon": "model", "presentation": "sheet", "placement": ["plugin", "features"], "backends": ["*"] }
+      ]
+    }
+  }
+}
