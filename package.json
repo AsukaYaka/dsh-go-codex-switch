@@ -1,6 +1,6 @@
 {
   "name": "dsh-go-codex-switch",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "scripts": {
     "test": "node --test"
   },
@@ -52,6 +52,10 @@
             "en": "Switch"
           },
           "icon": "refresh",
+          "effect": {
+            "type": "open",
+            "page": "panel:switcher"
+          },
           "backends": [
             "*"
           ]
@@ -62,6 +66,10 @@
           "id": "current-model",
           "icon": "model",
           "panel": "switcher",
+          "text": {
+            "zh": "查看 Codex 模型",
+            "en": "View Codex model"
+          },
           "backends": [
             "*"
           ]
