@@ -1271,7 +1271,7 @@ test('cancelled or out-of-order checks do not overwrite the last result', async 
   assert.match(p.data().pluginUpdateStatus, /99[.]10[.]0/)
 })
 
-async function liveFixture(t) {
+async function liveFixture(t, fetch) {
   const { DatabaseSync } = await import('node:sqlite')
   const sessions = []
   const inputs = []
@@ -1290,13 +1290,23 @@ async function liveFixture(t) {
       }
       const { model_provider, model } = row(sessionId)
       const prefs = options?.prefs.read()
+      let currentModel = prefs?.model || model
       const provider = state.wrongProvider ? 'unexpected' : model_provider
       state.wrongProvider = false
       let listener
       const session = {
         ref: { sessionId }, cwd: '/example', status: 'idle', provider,
         capabilities: {
-          models: { current: () => ({ model: prefs?.model || model }) },
+          models: {
+            current: () => ({ model: currentModel }),
+            list: async () => [{ id: 'host-cached', label: 'Host cached' }],
+            async set(ref) {
+              currentModel = ref.model
+              ;(state.modelSets ||= []).push(ref.model)
+              session.emit({ type: 'model.changed', model: ref.model, source: 'user' })
+              return { kind: 'switched' }
+            },
+          },
           modes: {
             current: () => prefs?.plan ? 'plan' : prefs?.mode || 'auto',
             cycle: () => [{ id: prefs?.mode || 'auto' }, { id: 'plan' }],
@@ -1322,7 +1332,7 @@ async function liveFixture(t) {
     },
   }
   const bridge = { codexBackend: backend, fileCodexPrefs: () => ({ read: () => ({}) }) }
-  const { config, channels, parse, open } = await fixture(t, undefined, false, bridge)
+  const { config, channels, parse, open } = await fixture(t, fetch, false, bridge)
   const prefs = path.join(path.dirname(channels), 'prefs.json')
   fs.mkdirSync(path.dirname(config), { recursive: true })
   fs.writeFileSync(config, 'model_provider="original"\nmodel="one"\n')
@@ -1552,4 +1562,129 @@ test('catalog metadata follows the exact model and rereads cache updates without
   templates[1].context_window = 333
   fs.writeFileSync(file, JSON.stringify({ models: templates }))
   assert.equal(buildCatalogDocument(dir, ['second']).models[0].context_window, 333)
+})
+
+test('native model options use the switched profile instead of the shared adapter cache and keep native set', async t => {
+  const f = await liveFixture(t)
+  const ids = async session => (await session.capabilities.models.list()).map(row => row.id)
+  assert.deepEqual(await ids(f.session), ['host-cached'])
+  f.panel.fill('work')
+  assert.match(await f.act('saveForm'), /当前对话已切到/)
+  await f.panel.refresh()
+  assert.deepEqual(await ids(f.sessions.at(-1)), ['host-cached'])
+  assert.deepEqual(await ids(f.session), ['one', 'two'])
+  assert.deepEqual(await f.session.capabilities.models.set({ model: 'two' }), { kind: 'switched' })
+  assert.deepEqual(f.state.modelSets, ['two'])
+  assert.equal(f.session.capabilities.models.current().model, 'two')
+  assert.deepEqual(f.inputs, [])
+})
+
+test('native model options stay isolated from global defaults, other sessions and out-of-order refreshes', async t => {
+  let aModels = ['model-a'], bModels = ['model-b']
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let delayed = false
+  const requests = new Map()
+  const f = await liveFixture(t, async (_url, options) => {
+    const key = options.headers.Authorization
+    if (delayed) return new Promise(resolve => requests.set(key, resolve))
+    return response(key === 'Bearer test-a' ? aModels : bModels)
+  })
+  const ids = async session => (await session.capabilities.models.list()).map(row => row.id)
+  f.panel.fill('a', 'test-a')
+  f.panel.fields({ defaultModel: 'model-a', modelsText: 'manual-a' })
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  assert.match(await f.pick('a', 'model-a'), /当前对话已切到/)
+  const other = await f.openOther()
+  other.subscribe(() => {})
+  await tick()
+  assert.deepEqual(await ids(other), ['host-cached'])
+  const global = f.open({})
+  global.fill('b', 'test-b')
+  global.fields({ defaultModel: 'model-b', modelsText: 'manual-b' })
+  await global.run('saveForm')
+  await global.refresh()
+  assert.deepEqual(await ids(f.session), ['model-a'])
+  assert.deepEqual(await ids(other), ['host-cached'])
+  const catalog = () => JSON.parse(read(path.join(path.dirname(f.config), 'codex-switch-catalog.json'))).models.map(row => row.slug)
+  assert.deepEqual(catalog(), ['model-b'])
+  aModels = ['model-a', 'new-a']
+  bModels = ['model-b', 'new-b']
+  await f.panel.refresh()
+  assert.deepEqual(await ids(f.session), ['model-a', 'new-a'])
+  assert.deepEqual(catalog(), ['model-b', 'new-b'])
+  const file = path.join(path.dirname(f.config), 'providers/.models-cache.json')
+  const cache = JSON.parse(read(file))
+  for (const entry of Object.values(cache)) entry.checkedAt = 0
+  fs.writeFileSync(file, JSON.stringify(cache))
+  delayed = true
+  t.mock.timers.tick(25_000)
+  requests.get('Bearer test-b')(response(['model-b', 'auto-b']))
+  await tick()
+  assert.deepEqual(await ids(f.session), ['model-a', 'new-a'])
+  requests.get('Bearer test-a')(response(['model-a', 'auto-a']))
+  await tick()
+  assert.deepEqual(await ids(f.session), ['auto-a', 'model-a'])
+  assert.deepEqual(catalog(), ['auto-b', 'model-b'])
+  assert.equal(process.kill.mock.callCount(), 0)
+})
+
+test('a changed profile connection never supplies its models to an older live connection', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('work')
+  await f.act('saveForm')
+  await f.panel.refresh()
+  f.panel.fields({ apiKey: 'replacement-test-key' })
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  assert.deepEqual(await f.session.capabilities.models.list(), [])
+  assert.equal(f.sessions.at(-1).status, 'idle')
+})
+
+test('note-only edits preserve native options and deleting the profile hides them without closing the session', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('work')
+  await f.act('saveForm')
+  await f.panel.refresh()
+  f.panel.fields({ note: 'updated note' })
+  await f.panel.run('saveOnly')
+  assert.deepEqual((await f.session.capabilities.models.list()).map(row => row.id), ['one', 'two'])
+  f.panel.run('requestDelete', { profile: 'work' })
+  assert.match(f.panel.run('doDelete', { profile: 'work' })[0].toast, /已移除档位/)
+  assert.deepEqual(await f.session.capabilities.models.list(), [])
+  await f.session.submit({ text: 'same connection' })
+  assert.deepEqual(f.inputs, [[f.id, f.provider(), 'same connection']])
+  assert.equal(f.session.status, 'idle')
+})
+
+test('failed handoff restores the previous profile model options with its connection', async t => {
+  const f = await liveFixture(t, async (_url, options) =>
+    response(options.headers.Authorization === 'Bearer test-a' ? ['one', 'only-a'] : ['one', 'only-b']))
+  const ids = async () => (await f.session.capabilities.models.list()).map(row => row.id)
+  f.panel.fill('a', 'test-a')
+  await f.act('saveForm')
+  await f.panel.refresh()
+  const provider = f.provider()
+  assert.deepEqual(await ids(), ['one', 'only-a'])
+  f.panel.fill('b', 'test-b')
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  f.state.wrongProvider = true
+  assert.match(await f.pick('b'), /已恢复原对话/)
+  assert.equal(f.provider(), provider)
+  assert.equal(f.row(f.id).model_provider, provider)
+  assert.deepEqual(await ids(), ['one', 'only-a'])
+  assert.match(await f.pick('b'), /当前对话已切到/)
+  assert.deepEqual(await ids(), ['one', 'only-b'])
+  assert.deepEqual(f.inputs, [])
+})
+
+test('a native provider change clears the plugin profile model options', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('work')
+  await f.act('saveForm')
+  await f.panel.refresh()
+  assert.deepEqual((await f.session.capabilities.models.list()).map(row => row.id), ['one', 'two'])
+  f.sessions.at(-1).emit({ type: 'session.ready', sessionId: f.id, model: 'one', provider: 'native-provider' })
+  assert.deepEqual((await f.session.capabilities.models.list()).map(row => row.id), ['host-cached'])
 })
