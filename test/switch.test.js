@@ -1,5 +1,5 @@
 import { test } from 'node:test'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -10,23 +10,34 @@ import { setImmediate as tick } from 'node:timers/promises'
 const read = file => fs.readFileSync(file, 'utf8')
 const response = ids => Response.json({ data: ids.map(id => ({ id })) })
 
-async function fixture(t, fetch = async () => response(['one', 'two'])) {
+async function fixture(t, fetch = async () => response(['one', 'two']), customHome = false) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'switch-test-'))
   const prev = { HOME: process.env.HOME, PATH: process.env.PATH }
   process.env.HOME = home
   process.env.PATH = home
+  const homes = ['CODEX_HOME', 'DSH_HOME'].map(key => [key, process.env[key]])
+  for (const [key] of homes) delete process.env[key]
+  if (customHome) {
+    process.env.CODEX_HOME = path.join(home, 'custom-codex')
+    process.env.DSH_HOME = path.join(home, 'custom-dsh')
+  }
   const stops = []
   t.after(() => {
     for (const stop of stops) stop()
     Object.assign(process.env, prev)
+    for (const [key, value] of homes) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     fs.rmSync(home, { recursive: true, force: true })
   })
   t.mock.method(process, 'kill', () => true)
   t.mock.method(globalThis, 'fetch', fetch)
   const plugin = await import('../lib/index.js?' + path.basename(home))
-  const dir = path.join(home, '.codex/providers')
-  const config = path.join(home, '.codex/config.toml')
-  const channels = path.join(home, '.dsh/dsh-go/agents/backends/codex/channels.json')
+  const codex = process.env.CODEX_HOME || path.join(home, '.codex')
+  const dir = path.join(codex, 'providers')
+  const config = path.join(codex, 'config.toml')
+  const channels = path.join(process.env.DSH_HOME || path.join(home, '.dsh'), 'dsh-go/agents/backends/codex/channels.json')
   fs.mkdirSync(path.dirname(channels), { recursive: true })
   fs.writeFileSync(channels, '{"channels":[{"id":"keep"}]}')
   const cache = () => JSON.parse(read(path.join(dir, '.models-cache.json')))
@@ -262,6 +273,9 @@ test('repeated paste uses the latest payload, and changing hosts drops imported 
   run('parseToml', { pasteText: 'model="one"\n[model_providers.demo]\nbase_url="https://example.test"\nexperimental_bearer_token="sample"\nhttp_headers={"X-Custom"="example"}' })
   assert.equal(data().defaultModel, 'one')
   fields({ baseUrl: 'https://other.test/v1/' })
+  assert.match(run('saveOnly')[0].toast, /API Key/)
+  assert.equal(request, undefined)
+  fields({ apiKey: 'replacement' })
   run('saveOnly')
   await refresh()
   assert.ok(!request.headers['X-Custom'])
@@ -910,4 +924,332 @@ test('missing local master key never silently replaces an existing credential st
   fs.renameSync(master + '.moved', master)
   p.run('refresh')
   assert.equal(p.data().items.find(i => i.trailing === '当前').title, 'one')
+})
+
+const projectConfig = (project, auth = 'experimental_bearer_token="sample"') => [
+  'model="one"', 'model_provider="demo"', '[model_providers.demo]',
+  'base_url="https://api.example.test/v1"', auth, 'http_headers={"X-Project"="' + project + '"}',
+].join('\n')
+
+test('dotted inline providers reserve their name and stay valid across switches', async t => {
+  const { open, config, parse } = await fixture(t)
+  fs.mkdirSync(path.dirname(config))
+  fs.writeFileSync(config, 'model_providers = { dsh_switch.name="team", dsh_switch.base_url="https://team.test/v1" }')
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  await p.refresh()
+  p.run('pick', { profile: 'a', model: 'two' })
+  const doc = parse(read(config))
+  assert.equal(doc.model_provider, 'dsh_switch_2')
+  assert.equal(doc.model_providers.dsh_switch.name, 'team')
+  assert.equal(doc.model, 'two')
+})
+
+test('duplicate fields prevent context writes and switching without leaking input', async t => {
+  const { config, open } = await fixture(t)
+  fs.mkdirSync(path.dirname(config))
+  const original = 'model="first"\nmodel="private-value"\n'
+  fs.writeFileSync(config, original)
+  const p = open()
+  p.fill('a')
+  for (const action of ['saveForm', 'saveContext']) {
+    const msg = p.run(action)[0].toast
+    assert.match(msg, /失败/)
+    assert.doesNotMatch(msg, /private-value/)
+    assert.equal(read(config), original)
+  }
+  await p.refresh()
+})
+
+test('explicit headers survive editing the suggested ID', async t => {
+  const { open, config, parse, dir } = await fixture(t)
+  const p = open()
+  p.run('parseToml', { pasteText: projectConfig('A') })
+  p.fields({ id: 'mine' })
+  p.run('saveForm')
+  await p.refresh()
+  assert.equal(parse(read(path.join(dir, 'mine.toml'))).extra_headers['X-Project'], 'A')
+  assert.equal(parse(read(config)).model_providers.dsh_switch.http_headers['X-Project'], 'A')
+})
+
+test('header changes invalidate selection and apply on the same model', async t => {
+  const { open, config, parse } = await fixture(t)
+  const p = open()
+  p.run('parseToml', { pasteText: projectConfig('A') })
+  p.run('saveForm')
+  await p.refresh()
+  p.run('parseToml', { pasteText: projectConfig('B') })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.equal(p.data().profileCount, '本机档位 · 1')
+  assert.ok(!p.data().items.some(row => row.trailing === '当前'))
+  p.run('pick', { profile: p.data().id, model: 'one' })
+  assert.equal(parse(read(config)).model_providers.dsh_switch.http_headers['X-Project'], 'B')
+  assert.ok(p.data().items.some(row => row.trailing === '当前'))
+})
+
+test('env provider reuse requires equivalent headers, ignoring name casing', async t => {
+  const { open, config, parse } = await fixture(t)
+  const p = open()
+  const name = 'DSH_SWITCH_TEST_PROJECT_KEY'
+  const prev = process.env[name]
+  t.after(() => { if (prev === undefined) delete process.env[name]; else process.env[name] = prev })
+  process.env[name] = 'sample'
+  p.run('parseToml', { pasteText: projectConfig('B') })
+  p.run('saveOnly')
+  await p.refresh()
+  for (const project of ['B', 'A']) {
+    fs.writeFileSync(config, projectConfig(project, 'env_key="' + name + '"').replace('X-Project', 'x-project'))
+    p.run('pick', { profile: p.data().id, model: 'two' })
+    const doc = parse(read(config))
+    assert.equal(doc.model_provider, project === 'B' ? 'demo' : 'dsh_switch')
+    assert.equal(doc.model_providers.demo.http_headers['x-project'], project)
+  }
+})
+
+test('prefs errors are visible and recover by picking the same model without rewriting config', async t => {
+  const { open, config, channels } = await fixture(t)
+  const prefs = path.join(path.dirname(channels), 'prefs.json')
+  fs.writeFileSync(prefs, '{"model":"old","keep":true}')
+  const p = open()
+  p.fill('a')
+  const rename = fs.renameSync
+  const failure = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === prefs) throw new Error('EIO')
+    return rename(from, to)
+  })
+  assert.match(p.run('saveForm')[0].toast, /偏好/)
+  await p.refresh()
+  assert.equal(process.kill.mock.callCount(), 0)
+  assert.equal(JSON.parse(read(prefs)).model, 'old')
+  assert.ok(!p.data().items.some(row => row.trailing === '当前'))
+  const pick = () => p.run('pick', { profile: 'a', model: 'one' })[0].toast
+  assert.match(pick(), /偏好/)
+  failure.mock.restore()
+  assert.match(pick(), /同步/)
+  assert.deepEqual(JSON.parse(read(prefs)), { model: 'one', keep: true })
+  assert.match(pick(), /已在使用/)
+  assert.ok(!fs.readdirSync(path.dirname(config)).some(name => name.startsWith('config.toml.bak-')))
+})
+
+test('legacy model switches reuse credentials while leaving legacy files alone', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  const original = 'api_key="sample"\nbase_url="https://example.test"\nmodels=["one","two"]'
+  fs.writeFileSync(path.join(dir, 'a.toml'), original)
+  fs.writeFileSync(path.join(dir, 'b.toml'), original.replace('sample', 'second'))
+  const p = open()
+  await p.refresh()
+  const pick = (profile, model) => {
+    p.run('pick', { profile, model })
+    return parse(read(config)).model_providers.dsh_switch.auth.args
+  }
+  const [helper, ref] = pick('a', 'one')
+  assert.equal(pick('a', 'two')[1], ref)
+  assert.notEqual(pick('b', 'two')[1], ref)
+  assert.equal(pick('a', 'one')[1], ref)
+  assert.equal(read(path.join(dir, 'a.toml')), original)
+  assert.equal(fs.readdirSync(path.dirname(helper)).filter(f => f.endsWith('.bin')).length, 2)
+})
+
+test('cleanup protects config, backups, trash, profiles and recent keys and rechecks after preview', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  await p.refresh()
+  const [helper, active] = parse(read(config)).model_providers.dsh_switch.auth.args
+  const root = path.dirname(helper)
+  const bin = id => path.join(root, id + '.bin')
+  const old = new Date(Date.now() - 10 * 86400000)
+  const make = (age = true) => {
+    const id = randomUUID()
+    fs.writeFileSync(bin(id), 'mock')
+    if (age) fs.utimesSync(bin(id), old, old)
+    return id
+  }
+  fs.utimesSync(bin(active), old, old)
+  const target = make()
+  const recent = make(false)
+  const refs = [make(), make(), make(), make()]
+  const trash = path.join(dir, '.trash')
+  fs.mkdirSync(trash)
+  fs.writeFileSync(path.join(dir, 'a.toml'), 'key_ref="' + refs[0] + '"')
+  fs.writeFileSync(path.join(dir, 'a.toml.bak-test'), 'key_ref="' + refs[1] + '"')
+  fs.writeFileSync(path.join(trash, 'deleted.toml'), 'key_ref="' + refs[2] + '"')
+  fs.writeFileSync(config + '.bak-test', 'auth = {args = ["helper", "' + refs[3] + '"]}')
+  fs.writeFileSync(path.join(root, 'unknown.bin'), 'unrelated')
+  p.run('reviewCleanup')
+  assert.match(p.data().cleanupStatus, /发现 1 个/)
+  assert.ok(!JSON.stringify(p.data()).includes(target))
+  const other = open('other')
+  assert.match(other.run('confirmCleanup')[0].toast, /失效/)
+  p.run('cancelCleanup')
+  assert.match(p.run('confirmCleanup')[0].toast, /失效/)
+  assert.ok(fs.existsSync(bin(target)))
+  p.run('reviewCleanup')
+  const extra = path.join(trash, 'new.toml')
+  fs.writeFileSync(extra, 'key_ref="' + target + '"')
+  assert.match(p.run('confirmCleanup')[0].toast, /变化/)
+  fs.writeFileSync(extra, 'bad =')
+  assert.match(p.run('reviewCleanup')[0].toast, /停止清理/)
+  assert.ok(fs.existsSync(bin(target)))
+  fs.writeFileSync(extra, '# empty')
+  p.run('reviewCleanup')
+  assert.match(p.run('confirmCleanup')[0].toast, /已清理 1 个/)
+  assert.ok(!fs.existsSync(bin(target)))
+  for (const id of [recent, active, ...refs]) assert.ok(fs.existsSync(bin(id)))
+  assert.equal(read(path.join(root, 'unknown.bin')), 'unrelated')
+  assert.ok(fs.existsSync(path.join(root, 'master.key')))
+  assert.ok(fs.existsSync(helper))
+  await other.refresh()
+})
+
+test('invalid prefs remain untouched, with a retry after repair', async t => {
+  const { open, channels } = await fixture(t)
+  const file = path.join(path.dirname(channels), 'prefs.json')
+  const p = open()
+  p.fill('a')
+  p.run('saveOnly')
+  await p.refresh()
+  const pick = () => p.run('pick', { profile: 'a', model: 'two' })[0].toast
+  for (const source of ['{', '[]', 'null']) {
+    fs.writeFileSync(file, source)
+    assert.match(pick(), /偏好/)
+    assert.equal(read(file), source)
+  }
+  fs.writeFileSync(file, '{}')
+  assert.match(pick(), /同步/)
+  assert.equal(JSON.parse(read(file)).model, 'two')
+})
+
+test('custom homes isolate both config and preferences and protect default-home references', async t => {
+  const { open, config, channels, parse } = await fixture(t, undefined, true)
+  const p = open()
+  p.fill('work')
+  p.run('saveForm')
+  await p.refresh()
+  const [helper] = parse(read(config)).model_providers.dsh_switch.auth.args
+  const prefs = path.join(path.dirname(channels), 'prefs.json')
+  assert.equal(JSON.parse(read(prefs)).model, 'one')
+  const defaults = path.join(process.env.HOME, '.codex')
+  assert.ok(!fs.existsSync(defaults))
+  const id = randomUUID()
+  const file = path.join(path.dirname(helper), id + '.bin')
+  fs.writeFileSync(file, 'mock')
+  fs.utimesSync(file, 0, 0)
+  fs.mkdirSync(defaults)
+  fs.writeFileSync(path.join(defaults, 'config.toml'), 'key_ref="' + id + '"')
+  assert.match(p.run('reviewCleanup')[0].toast, /没有可清理/)
+  assert.ok(fs.existsSync(file))
+})
+
+test('explicitly empty pasted headers clear old values, copied profiles do not inherit hidden headers', async t => {
+  const { open, dir, parse } = await fixture(t)
+  const p = open()
+  p.run('parseToml', { pasteText: projectConfig('A') })
+  p.run('saveForm')
+  await p.refresh()
+  const original = p.data().id
+  p.run('loadActive')
+  p.fields({ id: 'copy', apiKey: 'other' })
+  p.run('saveOnly')
+  await p.refresh()
+  const headers = id => parse(read(path.join(dir, id + '.toml'))).extra_headers
+  assert.deepEqual(Object.keys(headers('copy')), [])
+  assert.equal(headers(original)['X-Project'], 'A')
+  p.run('parseToml', { pasteText: projectConfig('A').replace('{"X-Project"="A"}', '{}') })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.deepEqual(Object.keys(headers(original)), [])
+})
+
+test('a malformed cache falls back to local models and a missing helper is reinstalled on switch', async t => {
+  const { open, config, dir, cache, parse } = await fixture(t)
+  const p = open()
+  p.fill('work')
+  p.fields({ modelsText: 'fallback' })
+  p.run('saveForm')
+  await p.refresh()
+  const [helper] = parse(read(config)).model_providers.dsh_switch.auth.args
+  fs.unlinkSync(helper)
+  const data = cache()
+  data.work.models = [null, { id: 'broken' }]
+  fs.writeFileSync(path.join(dir, '.models-cache.json'), JSON.stringify(data))
+  p.run('refresh')
+  assert.ok(p.data().items.some(i => i.title === 'fallback'))
+  p.run('pick', { profile: 'work', model: 'fallback' })
+  assert.ok(fs.existsSync(helper))
+  assert.equal(parse(read(config)).model, 'fallback')
+})
+
+test('plugin release check is manual, compares numeric versions and only opens the project release page', async t => {
+  const { pluginVersion, latestRelease } = await import('../lib/plugin-update.js')
+  const expected = 'https://github.com/AsukaYaka/dsh-go-codex-switch/releases/latest'
+  let version = '100.10.0'
+  const { open } = await fixture(t, async (url, opts) => {
+    assert.equal(url, expected)
+    assert.equal(opts.method, 'HEAD')
+    assert.equal(opts.redirect, 'manual')
+    assert.equal(opts.credentials, 'omit')
+    assert.equal(opts.headers, undefined)
+    return new Response(null, { status: 302, headers: { Location: expected.replace('/latest', '/tag/v' + version) } })
+  })
+  const p = open()
+  const other = open('second')
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.ok(p.data().pluginUpdateStatus.includes(pluginVersion))
+  const cli = p.data().updateStatus
+  const check = async () => (await p.run('checkPluginUpdate').result())[0].patch.pluginUpdateStatus
+  assert.match(await check(), /发现新版 v100.10.0/)
+  version = pluginVersion
+  assert.match(await check(), /已是最新/)
+  version = '0.9.9'
+  assert.match(await check(), /高于当前正式版/)
+  assert.equal(p.data().updateStatus, cli)
+  assert.match(other.data().pluginUpdateStatus, /手动检查/)
+  assert.equal(latestRelease, expected)
+  assert.deepEqual(p.run('openPluginRelease', { url: 'https://other.test' }), [{ link: expected }])
+})
+
+test('plugin check falls back to API, rejects unstable tags, and reports access limits', async t => {
+  let api = () => Response.json({ tag_name: 'v999.2.0' })
+  const { open } = await fixture(t, async (url, opts) => {
+    if (opts.method === 'HEAD') return Response.redirect('https://other.test/releases/tag/v100.0.0')
+    assert.equal(url, 'https://api.github.com/repos/AsukaYaka/dsh-go-codex-switch/releases/latest')
+    assert.equal(opts.redirect, 'manual')
+    return api()
+  })
+  const p = open()
+  const check = async () => (await p.run('checkPluginUpdate').result())[0].patch.pluginUpdateStatus
+  assert.match(await check(), /发现新版 v999.2.0/)
+  for (const data of [{ tag_name: 'v999.0.0-beta' }, { tag_name: 'v999.0.0', draft: true },
+    { tag_name: 'v999.0.0', prerelease: true }, { tag_name: 'arbitrary text' }]) {
+    api = () => Response.json(data)
+    assert.match(await check(), /无法确认/)
+  }
+  api = () => new Response(null, { status: 403 })
+  assert.match(await check(), /限制访问/)
+  api = () => { throw new Error('private error') }
+  assert.match(await check(), /检查失败/)
+  assert.doesNotMatch(p.data().pluginUpdateStatus, /private error/)
+})
+
+test('cancelled or out-of-order checks do not overwrite the last result', async t => {
+  const pending = []
+  const { open } = await fixture(t, () => new Promise(resolve => pending.push(resolve)))
+  const p = open()
+  const check = signal => p.run('checkPluginUpdate').result(signal)
+  const first = check()
+  const second = check()
+  const release = v => Response.redirect('https://github.com/AsukaYaka/dsh-go-codex-switch/releases/tag/v' + v)
+  pending[1](release('99.10.0'))
+  await second
+  pending[0](release('99.9.0'))
+  assert.deepEqual(await first, [])
+  const controller = new AbortController()
+  controller.abort()
+  assert.deepEqual(await check(controller.signal), [])
+  assert.match(p.data().pluginUpdateStatus, /99[.]10[.]0/)
 })

@@ -6,6 +6,8 @@
 
 在 DSH Go 手机原生界面中**一键切换 Codex CLI 的 API Key 档位、模型、默认上下文窗口，并检测/升级 Codex CLI 版本**。切换会尝试重连后端。已有会话可能仍使用原模型，建议新建对话验证。
 
+从 v1.3.0 开始，在「设置 → Codex 通道切换插件」点「检查插件更新」，即可比较已安装版本与 GitHub 最新正式版。点「打开发行页」查看更新说明和下载插件。检查仅在手动点击时联网，不会安装软件或发送档位配置。
+
 ## ✨ 功能特性
 
 1. **输入框上方实时状态条**：显示当前生效的 `渠道 · 模型`（如 `工作·GPT-6.1-sol`）。
@@ -19,6 +21,7 @@
 3. **粘贴识别与自由编辑**
    - 直接把 `config.toml` 原文粘贴进面板，点「识别配置」即可自动解析 `base_url`、`model`、`experimental_bearer_token` 和 `http_headers`。粘贴的 `env_key` 只提示变量名，需自行填入 Key。「载入当前」可读取本机配置指定的环境变量。
    - 识别后所有字段（档位 ID、显示名、Base URL、Key、默认模型、可用模型列表、备注）均可直接在面板修改后保存。
+   - 同一接口下，修改导入时建议的 ID 会保留粘贴内容里明确填写的请求头。要清除自定义头，请重新导入带有 `http_headers = {}` 的配置。换地址后须重新填 Key，不沿用旧接口的请求头。
    - 自动附带官方 Codex 客户端请求头（`originator`、`User-Agent` 动态匹配本机 Codex 版本），避免第三方网关因缺少客户端标识返回 403。
 4. **默认上下文窗口设置**
    - 支持一键预设（默认 / 256K / 400K）或自定义 `model_context_window` 与 `model_auto_compact_token_limit`。
@@ -36,8 +39,10 @@
 方式一，下载 [GitHub Release](https://github.com/AsukaYaka/dsh-go-codex-switch/releases) 中的安装包，在下载目录执行以下命令。四页布局从 v1.2.0 开始提供。
 
 ```sh
-dsh plugin --profile web add ./dsh-go-codex-switch-1.2.1.tgz
+dsh plugin --profile web add ./dsh-go-codex-switch-1.3.0.tgz
 ```
+
+使用新版安装包更新时也执行上面的命令，随后重启引擎。
 
 方式二：通过 GitHub 仓库安装（在引擎所在的终端执行）：
 ```sh
@@ -50,6 +55,8 @@ mkdir -p "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins"
 git clone https://github.com/AsukaYaka/dsh-go-codex-switch.git "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/dsh-go-codex-switch"
 dsh plugin --profile web add "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/dsh-go-codex-switch"
 ```
+
+源码安装需要安装锁定的运行时依赖 `smol-toml`。若从克隆目录直接加载插件，请先在该目录执行 `npm ci --ignore-scripts`。插件优先使用引擎设置的 `CODEX_HOME` 和 `DSH_HOME`，未设置时分别使用 `~/.codex` 和 `~/.dsh`。
 
 安装完成后，到 App 的「引擎」页**重启一次引擎**加载插件。之后在任意对话输入框上方即可看到模型状态条和「切模型」胶囊（插件已声明 `backends: ["*"]`，在 Codex 后端和默认 `dsh` 后端会话中均显示）。
 
@@ -67,10 +74,18 @@ Base URL 请填写 HTTPS 接口根地址，不含账号、查询参数或片段�
 - **模型**　点选模型即可切换。输入「工作 mini」可筛选同时匹配两个关键词的结果。「刷新」会重新请求模型列表。
 - **档位**　查看本机档位和打码密钥。点「移除」后在原位确认或取消，确认后文件移入 `.trash`。「重读本地」只读取本机文件。
 - **添加**　可粘贴 TOML、载入当前配置或手动填写。「载入当前」匹配到已有档位时，表单保留该档位的默认模型和备用列表。临时切换的模型显示在「模型」页。展开「名称、分组与备用模型」可编辑可选项。点「保存并切换」或「仅保存」完成操作。
-- **设置**　选择自动、256K、400K 或填写自定义值，点「保存并重连」生效。下方可以检查和升级 Codex CLI。
+- **设置**　选择自动、256K、400K 或填写自定义值，点「保存并重连」生效。下方分别提供 Codex CLI 升级、插件更新检查和凭据清理。
 
 ### 3. 切换后为什么没有立即换模型？
 已有会话可能缓存旧连接。插件仅尝试重连当前宿主唯一匹配的 Codex 子进程。若提示无法自动重连，请新建对话或重启引擎。
+
+如果看到「DSH 偏好未同步」，表示 Codex 配置和 DSH 的模型选择不一致。请检查 `$DSH_HOME/dsh-go/agents/backends/codex/prefs.json` 的格式与写权限，再点选一次相同模型。插件会重试同步，保留其他偏好，不重复改写 Codex 配置。
+
+### 4. 清理未引用凭据
+
+在「设置 → 凭据清理」中先点「检查未引用凭据」。只检查保存至少 7 天的密文，核对默认与当前 Codex 目录中的配置、档位、同目录备份和档位回收站。确认时会重新检查，预览 60 秒内有效。读取或解析失败时会停止。
+
+**永久删除无法撤销。** 其他 Codex 目录、已移出的备份和离线设备不在检查范围内。需要用它们恢复时请取消清理，保留完整凭据目录。
 
 ## ⚠️ 注意事项与免责声明
 

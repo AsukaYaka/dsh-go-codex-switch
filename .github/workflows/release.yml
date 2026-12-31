@@ -1,0 +1,50 @@
+name: Publish plugin
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check tag and test plugin
+        run: |
+          test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          test -f "docs/release-$GITHUB_REF_NAME.md"
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm test
+      - name: Package and verify the standalone archive
+        run: |
+          npm pack --ignore-scripts
+          file="dsh-go-codex-switch-${GITHUB_REF_NAME#v}.tgz"
+          sha256sum "$file" > "$file.sha256"
+          temp=$(mktemp -d)
+          tar -xzf "$file" -C "$temp"
+          cd "$temp/package"
+          test -f cordis.patch.yml
+          test -f node_modules/smol-toml/package.json
+          node --input-type=module -e 'import { apply } from "./lib/index.js"; if (typeof apply !== "function") process.exit(1)'
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file="dsh-go-codex-switch-${GITHUB_REF_NAME#v}.tgz"
+          gh release create "$GITHUB_REF_NAME" "$file" "$file.sha256" --verify-tag --latest \
+            --title "dsh-go-codex-switch $GITHUB_REF_NAME" --notes-file "docs/release-$GITHUB_REF_NAME.md"
