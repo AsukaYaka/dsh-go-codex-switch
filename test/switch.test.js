@@ -373,3 +373,159 @@ test('new imports do not generate a provider and model alias', async t => {
   assert.equal(data().label, '')
   assert.equal(data().defaultModel, 'gpt-6.1-sol')
 })
+
+test('round-trip: loading the active profile preserves manual fallback models when only a note changes', async t => {
+  const { open, dir, parse } = await fixture(t, async () => new Response('', { status: 503 }))
+  const p = open()
+  p.fill('work')
+  p.fields({ modelsText: 'one, two' })
+  p.run('saveForm')
+  await p.refresh()
+  p.run('loadActive')
+  p.fields({ note: 'edited' })
+  p.run('saveOnly')
+  await p.refresh()
+  const file = path.join(dir, 'work.toml')
+  assert.deepEqual(parse(read(file)).models, ['one', 'two'])
+  assert.ok(p.data().items.some(row => row.title === 'two'))
+  p.fields({ modelsText: '' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.deepEqual(parse(read(file)).models, [])
+})
+
+test('round-trip: load active honors the exact profile ID even when endpoint and key are shared', async t => {
+  const { open, dir, parse } = await fixture(t)
+  const p = open()
+  for (const id of ['alpha', 'beta']) {
+    p.fill(id, 'same')
+    p.fields({ note: id, channel: id })
+    p.run('saveForm')
+  }
+  await p.refresh()
+  p.run('loadActive')
+  assert.equal(p.data().id, 'beta')
+  p.fields({ note: 'edited beta' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.equal(parse(read(path.join(dir, 'alpha.toml'))).note, 'alpha')
+  assert.equal(parse(read(path.join(dir, 'beta.toml'))).note, 'edited beta')
+})
+
+test('round-trip: a profile using a full models URL stays selected after switching', async t => {
+  const { open, config, dir, parse } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'team.toml'), [
+    'channel = "工作"', 'base_url = "https://api.example.test/v1/models/"',
+    'api_key = "sample"', 'default_model = "one"',
+  ].join('\n'))
+  const p = open()
+  await p.refresh()
+  p.run('pick', { profile: 'team', model: 'two' })
+  assert.equal(parse(read(config)).model_providers.OpenAI.base_url, 'https://api.example.test/v1')
+  assert.equal(p.data().profileLabel, '工作')
+  assert.equal(p.data().items.find(i => i.trailing === '当前')?.title, 'two')
+  p.run('loadActive')
+  assert.equal(p.data().id, 'team')
+})
+
+test('round-trip: a local env_key config is recognized as active without rewriting it', async t => {
+  const { open, config } = await fixture(t)
+  const envName = 'DSH_SWITCH_FIXTURE_KEY'
+  const original = process.env[envName]
+  process.env[envName] = 'local-test-value'
+  t.after(() => {
+    if (original === undefined) delete process.env[envName]
+    else process.env[envName] = original
+  })
+  const p = open()
+  p.fill('team', process.env[envName])
+  p.fields({ channel: '工作' })
+  p.run('saveOnly')
+  await p.refresh()
+  const source = [
+    'model="one"', 'model_provider="demo"', '[model_providers.demo]',
+    'base_url="https://api.example.test/v1"', 'env_key="' + envName + '"',
+  ].join('\n')
+  fs.writeFileSync(config, source)
+  p.run('refresh')
+  assert.equal(p.data().profileLabel, '工作')
+  assert.equal(p.data().items.find(i => i.trailing === '当前')?.title, 'one')
+  p.run('pick', { profile: 'team', model: 'one' })
+  assert.equal(read(config), source)
+  p.run('parseToml', { pasteText: source })
+  assert.equal(p.data().apiKey, '')
+})
+
+test('round-trip: TOML decimal separators in context settings can be displayed and saved', async t => {
+  const { open, config, parse } = await fixture(t)
+  fs.mkdirSync(path.dirname(config))
+  fs.writeFileSync(config, 'model_context_window = 262_144\nmodel_auto_compact_token_limit = 230_000\n')
+  const p = open()
+  assert.equal(p.data().contextLabel, '256K 上下文')
+  assert.equal(p.data().ctxPresets[1].icon, 'check')
+  assert.match(p.run('saveContext')[0].toast, /已设为/)
+  assert.equal(parse(read(config)).model_auto_compact_token_limit, 230000)
+  assert.equal(parse('label = "230_000"').label, '230_000')
+})
+
+test('round-trip: open sessions see each other’s saved models without sharing form drafts', async t => {
+  const { open } = await fixture(t)
+  const a = open('a')
+  const b = open('b')
+  b.fields({ id: 'draft', ctxWindowText: '100000', query: 'two' })
+  a.fill('work')
+  a.run('saveForm')
+  await a.refresh()
+  assert.equal(b.data().profileCount, '本机档位 · 1')
+  assert.equal(b.data().modelTitle, 'one')
+  assert.equal(b.data().items[1].title, 'two')
+  a.run('pick', { profile: 'work', model: 'two' })
+  assert.equal(b.data().modelTitle, 'two')
+  a.run('presetContext', { window: '400000', compact: '350000' })
+  a.run('saveContext')
+  assert.equal(b.data().contextLabel, '400K 上下文')
+  assert.equal(b.data().ctxWindowText, '100000')
+  assert.equal(b.data().id, 'draft')
+  assert.equal(b.data().apiKey, '')
+  a.run('requestDelete', { profile: 'work' })
+  assert.equal(b.data().pendingDeleteId, '')
+  a.run('doDelete', { profile: 'work' })
+  assert.equal(b.data().profileCount, '本机档位 · 0')
+})
+
+test('ambiguous unmarked profiles never select or overwrite the first match', async t => {
+  const { open, config } = await fixture(t)
+  const p = open()
+  for (const id of ['alpha', 'beta']) {
+    p.fill(id, 'shared')
+    p.run('saveForm')
+  }
+  await p.refresh()
+  const unmarked = read(config).replace(/^# current_profile: beta\n/, '')
+  fs.writeFileSync(config, unmarked)
+  p.run('loadActive')
+  assert.ok(!['alpha', 'beta'].includes(p.data().id))
+  assert.equal(p.data().items.filter(i => i.trailing === '当前').length, 0)
+  p.run('pick', { profile: 'beta', model: 'one' })
+  assert.match(read(config), /^# current_profile: beta\n/)
+  assert.equal(p.data().items.filter(i => i.trailing === '当前').length, 1)
+})
+
+test('a second session receives an automatic refresh even after the first session closes', async t => {
+  let finish, calls = 0
+  const { open, dir } = await fixture(t, () => new Promise(resolve => {
+    calls++
+    finish = resolve
+  }))
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'a.toml'), 'base_url="https://example.test/v1"\napi_key="demo"\n')
+  const a = open('a')
+  const b = open('b')
+  a.stop()
+  assert.equal(calls, 1)
+  finish(response(['model-a']))
+  await tick()
+  assert.ok(b.data().items.some(i => i.title === 'model-a'))
+  assert.doesNotMatch(b.data().resultLabel, /刷新中/)
+})
