@@ -529,3 +529,121 @@ test('a second session receives an automatic refresh even after the first sessio
   assert.ok(b.data().items.some(i => i.title === 'model-a'))
   assert.doesNotMatch(b.data().resultLabel, /刷新中/)
 })
+
+for (const stage of ['config write', 'backup write', 'backup rename', 'config rename']) {
+  test('switch tolerates failed ' + stage + ' and can retry without losing the original', async t => {
+    const { open, config, channels, parse } = await fixture(t)
+    const p = open()
+    p.fill('team')
+    p.run('saveOnly')
+    await p.refresh()
+    const before = 'model = "old"\n[features]\ngoals = false\n'
+    const prefs = path.join(path.dirname(channels), 'prefs.json')
+    fs.writeFileSync(config, before)
+    fs.writeFileSync(prefs, '{"model":"old","keep":true}')
+    const { readdirSync, readFileSync, writeFileSync, renameSync } = fs
+    t.mock.method(fs, 'readdirSync', (dir, ...rest) =>
+      dir === '/proc' ? ['987654'] : readdirSync(dir, ...rest))
+    t.mock.method(fs, 'readFileSync', (file, ...rest) =>
+      file === '/proc/987654/cmdline' ? '/bin/codex\0app-server\0' : readFileSync(file, ...rest))
+    const write = t.mock.method(fs, 'writeFileSync', (file, data, opts) => {
+      if (String(file).startsWith(config + '.') && stage === (Buffer.isBuffer(data) ? 'backup write' : 'config write')) {
+        writeFileSync(file, data.slice(0, 5), opts)
+        throw new Error('ENOSPC')
+      }
+      return writeFileSync(file, data, opts)
+    })
+    const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (stage === 'config rename' && to === config) throw new Error('EIO')
+      if (stage === 'backup rename' && to.startsWith(config + '.bak-')) throw new Error('EIO')
+      return renameSync(from, to)
+    })
+    const pick = () => p.run('pick', { profile: 'team', model: 'two' })[0].toast
+    const checkFiles = count => {
+      const dir = path.dirname(config)
+      const files = fs.readdirSync(dir).filter(name => name.startsWith('config.toml.'))
+      for (const file of files) {
+        assert.match(file, /^config\.toml\.bak-/)
+        assert.equal(read(path.join(dir, file)), before)
+        assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600)
+      }
+      assert.equal(files.length, count)
+    }
+    assert.match(pick(), stage.endsWith('rename') ? /EIO/ : /ENOSPC/)
+    assert.equal(read(config), before)
+    assert.equal(read(prefs), '{"model":"old","keep":true}')
+    assert.equal(process.kill.mock.callCount(), 0)
+    const completed = stage === 'config rename' ? 1 : 0
+    checkFiles(completed)
+    write.mock.restore()
+    rename.mock.restore()
+    assert.match(pick(), /已切到/)
+    assert.equal(parse(read(config)).model, 'two')
+    assert.deepEqual(JSON.parse(read(prefs)), { model: 'two', keep: true })
+    assert.deepEqual(process.kill.mock.calls.map(c => c.arguments), [[987654, 'SIGTERM']])
+    checkFiles(completed + 1)
+  })
+}
+
+test('suggested import ID skips files that cannot be parsed as profiles', async t => {
+  const { open, dir } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  const broken = path.join(dir, 'example-test.toml')
+  const original = 'note = "unfinished'
+  fs.writeFileSync(broken, original)
+  const p = open()
+  p.run('parseToml', { pasteText: 'model="two"\n[model_providers.demo]\nbase_url="https://api.example.test"\nexperimental_bearer_token="sample"' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.equal(read(broken), original)
+  assert.ok(fs.existsSync(path.join(dir, 'example-test-2.toml')))
+})
+
+test('editing a note after switching models preserves the saved profile default and manual list', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  const p = open()
+  p.fill('team')
+  p.fields({ modelsText: 'one, fallback' })
+  p.run('saveForm')
+  await p.refresh()
+  p.run('pick', { profile: 'team', model: 'two' })
+  p.run('loadActive')
+  assert.equal(p.data().modelTitle, 'two')
+  assert.equal(p.data().defaultModel, 'one')
+  assert.equal(p.data().note, '')
+  p.fields({ note: 'new note' })
+  p.run('saveOnly')
+  await p.refresh()
+  const profile = parse(read(path.join(dir, 'team.toml')))
+  assert.equal(profile.note, 'new note')
+  assert.equal(profile.default_model, 'one')
+  assert.deepEqual(profile.models, ['one', 'fallback'])
+  assert.equal(parse(read(config)).model, 'two')
+  p.fields({ defaultModel: 'fallback' })
+  p.run('saveForm')
+  await p.refresh()
+  assert.equal(parse(read(config)).model, 'fallback')
+  assert.equal(parse(read(path.join(dir, 'team.toml'))).default_model, 'fallback')
+})
+
+test('an import cannot silently overwrite a profile added or edited by another panel', async t => {
+  const { open, dir, parse } = await fixture(t)
+  const a = open('a')
+  const b = open('b')
+  const source = 'model="two"\n[model_providers.demo]\nbase_url="https://api.example.test"\nexperimental_bearer_token="sample"'
+  const file = path.join(dir, 'example-test.toml')
+  for (const note of ['first', 'second']) {
+    a.run('parseToml', { pasteText: source })
+    b.run('parseToml', { pasteText: source })
+    b.fields({ note })
+    b.run('saveOnly')
+    await b.refresh()
+    assert.match(a.run('saveForm')[0].toast, /已变化/)
+    assert.equal(parse(read(file)).note, note)
+    assert.equal(process.kill.mock.callCount(), 0)
+  }
+  b.fields({ note: 'third' })
+  b.run('saveOnly')
+  await b.refresh()
+  assert.equal(parse(read(file)).note, 'third')
+})
