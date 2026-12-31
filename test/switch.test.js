@@ -1,4 +1,6 @@
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -94,7 +96,8 @@ test('switch keeps user settings, other providers and channels, writes distinct 
   assert.equal(doc.approval_policy, 'on-request')
   assert.ok(text.includes('model = "leave"\r\n[fake]'))
   assert.ok(text.includes('model = "nested"'))
-  assert.ok(!text.includes('stale'))
+  assert.equal(doc.model_providers.OpenAI.http_headers.stale, 'old')
+  assert.ok(!doc.model_providers[doc.model_provider].http_headers.stale)
   assert.equal((text.match(/\[model_providers.OpenAI\]/g) || []).length, 1)
   assert.equal(JSON.parse(read(channels)).channels[0].id, 'keep')
   const dir = path.dirname(config)
@@ -166,7 +169,7 @@ test('paste, load active and reimport preserve custom headers and isolate keys a
   assert.equal(request.url, 'https://api.example.test/v1/models')
   assert.equal(request.headers['X-Test'], 'abc')
   assert.equal(request.redirect, 'error')
-  assert.equal(parse(read(config)).model_providers.OpenAI.http_headers['X-Test'], 'abc')
+  assert.equal(parse(read(config)).model_providers.dsh_switch.http_headers['X-Test'], 'abc')
   assert.equal((read(config).match(/User-Agent/g) || []).length, 1)
   run('loadActive')
   assert.equal(data().modelsText, '')
@@ -235,10 +238,10 @@ test('stale confirmation cannot remove a replaced profile', async t => {
   assert.ok(fs.existsSync(path.join(dir, 'a.toml')))
 })
 
-test('unknown inline layout leaves existing config intact and reports a partial save', async t => {
+test('malformed configuration is left intact and reports a partial save', async t => {
   const { open, config, dir } = await fixture(t)
   fs.mkdirSync(path.dirname(config))
-  const before = 'model_providers = { other = { name = "keep" } }\n'
+  const before = 'model_providers = { other = { name = "keep" }\n'
   fs.writeFileSync(config, before)
   const { run, fill, refresh } = open()
   fill('a')
@@ -422,7 +425,7 @@ test('round-trip: a profile using a full models URL stays selected after switchi
   const p = open()
   await p.refresh()
   p.run('pick', { profile: 'team', model: 'two' })
-  assert.equal(parse(read(config)).model_providers.OpenAI.base_url, 'https://api.example.test/v1')
+  assert.equal(parse(read(config)).model_providers.dsh_switch.base_url, 'https://api.example.test/v1')
   assert.equal(p.data().profileLabel, '工作')
   assert.equal(p.data().items.find(i => i.trailing === '当前')?.title, 'two')
   p.run('loadActive')
@@ -485,7 +488,7 @@ test('round-trip: open sessions see each other’s saved models without sharing 
   a.run('presetContext', { window: '400000', compact: '350000' })
   a.run('saveContext')
   assert.equal(b.data().contextLabel, '400K 上下文')
-  assert.equal(b.data().ctxWindowText, '100000')
+  assert.equal(b.data().ctxWindowText, '400000')
   assert.equal(b.data().id, 'draft')
   assert.equal(b.data().apiKey, '')
   a.run('requestDelete', { profile: 'work' })
@@ -545,6 +548,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
     t.mock.method(fs, 'readdirSync', (dir, ...rest) =>
       dir === '/proc' ? ['987654'] : readdirSync(dir, ...rest))
     t.mock.method(fs, 'readFileSync', (file, ...rest) =>
+      file === '/proc/987654/status' ? 'PPid: ' + process.pid :
       file === '/proc/987654/cmdline' ? '/bin/codex\0app-server\0' : readFileSync(file, ...rest))
     const write = t.mock.method(fs, 'writeFileSync', (file, data, opts) => {
       if (String(file).startsWith(config + '.') && stage === (Buffer.isBuffer(data) ? 'backup write' : 'config write')) {
@@ -646,4 +650,264 @@ test('an import cannot silently overwrite a profile added or edited by another p
   b.run('saveOnly')
   await b.refresh()
   assert.equal(parse(read(file)).note, 'third')
+})
+
+test('metadata edits survive HTTP 401 with cached remote models, key changes do not', async t => {
+  let offline = false
+  const { open, cache, dir } = await fixture(t, async () => offline ? new Response('', { status: 401 }) : response(['live-a', 'live-b']))
+  const p = open()
+  p.fill('a')
+  p.fields({ modelsText: 'static-m' })
+  p.run('saveForm')
+  await p.refresh()
+  offline = true
+  p.run('loadActive')
+  p.fields({ note: 'edited' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.deepEqual(cache().a.models, ['live-a', 'live-b'])
+  assert.match(cache().a.error, /401/)
+  assert.ok(p.data().items.some(i => i.title === 'live-b'))
+  assert.match(read(path.join(dir, 'a.toml')), /static-m/)
+  p.fields({ apiKey: 'new-key' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.deepEqual(cache().a.models, [])
+  assert.ok(p.data().items.some(i => i.title === 'static-m'))
+})
+
+test('external context changes replace stale presets and reject an unseen conflicting write', async t => {
+  const { open, config } = await fixture(t)
+  const p = open()
+  fs.mkdirSync(path.dirname(config), { recursive: true })
+  p.run('presetContext', { window: '262144', compact: '230000' })
+  fs.writeFileSync(config, 'model_context_window = 199999\n')
+  p.run('refresh')
+  assert.equal(p.data().ctxWindowText, '199999')
+  assert.equal(p.data().compactLimitText, '')
+  assert.ok(p.data().ctxPresets.every(x => !x.icon))
+  p.fields({ ctxWindowText: '128000' })
+  fs.writeFileSync(config, 'model_context_window = 200000\n')
+  assert.match(p.run('saveContext')[0].toast, /已变化/)
+  assert.equal(read(config), 'model_context_window = 200000\n')
+})
+
+test('closing the last subscriber resets search and pagination even after late events', async t => {
+  const { open } = await fixture(t, async () => response(Array.from({ length: 18 }, (_, i) => 'test-' + i)))
+  const p = open()
+  p.fill('a')
+  p.run('saveOnly')
+  await p.refresh()
+  p.fields({ query: 'test' })
+  p.run('changePage', { key: 'models', index: 1 })
+  p.stop()
+  p.fields({ query: 'stale' })
+  const next = open()
+  assert.equal(next.data().query, '')
+  assert.equal(next.data().items[1].title, 'test-0')
+  p.stop()
+  next.fields({ query: 'test-17' })
+  next.run('refresh')
+  assert.equal(next.data().resultLabel, '1 个匹配结果')
+})
+
+test('DSH active connections block switching without clearing channels or claiming success', async t => {
+  const { open, config, channels } = await fixture(t)
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  await p.refresh()
+  const before = read(config)
+  for (const baseUrl of ['http://127.0.0.1:1234/gw/test', 'https://example.test/v1']) {
+    const binding = JSON.stringify({ active: 'a', channels: [{ id: 'a', baseUrl }] })
+    fs.writeFileSync(channels, binding)
+    p.run('refresh')
+    assert.match(p.data().profileLabel, /DSH/)
+    assert.ok(!p.data().items.some(i => i.trailing === '当前'))
+    for (const model of ['one','two']) assert.match(p.run('pick', { profile: 'a', model })[0].toast, /DSH/)
+    assert.equal(read(config), before)
+    assert.equal(read(channels), binding)
+  }
+})
+
+test('editing an unrelated draft cannot overwrite a manually entered existing ID', async t => {
+  const { open, dir } = await fixture(t)
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  p.fill('b')
+  p.run('saveOnly')
+  await p.refresh()
+  const file = path.join(dir, 'b.toml')
+  const before = read(file)
+  p.run('loadActive')
+  p.fields({ id: 'b', note: 'wrong' })
+  assert.match(p.run('saveOnly')[0].toast, /ID/)
+  assert.equal(read(file), before)
+})
+
+test('switching providers preserves login settings and nested provider tables', async t => {
+  const { open, config, parse } = await fixture(t)
+  fs.mkdirSync(path.dirname(config))
+  const provider = '[model_providers.OpenAI]\nname="old"\nrequires_openai_auth=true\n[model_providers.OpenAI.capabilities]\nexternal_web_access=false\n'
+  fs.writeFileSync(config, 'model_provider="OpenAI"\n' + provider)
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  await p.refresh()
+  const doc = parse(read(config))
+  assert.ok(read(config).includes(provider))
+  assert.notEqual(doc.model_provider, 'OpenAI')
+  assert.equal(doc.model_providers[doc.model_provider].base_url, 'https://api.example.test/v1')
+})
+
+test('inline providers expand once and preserve unrelated strings, headers and settings', async t => {
+  const { open, config, parse } = await fixture(t)
+  fs.mkdirSync(path.dirname(config))
+  fs.writeFileSync(config, 'model_providers = { other = { name = "a,b#c", http_headers = { X = "a=b" } }, dsh_switch = { name="reserved" } }\n[features]\ngoals=true\n')
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  await p.refresh()
+  p.run('pick', { profile: 'a', model: 'two' })
+  const doc = parse(read(config))
+  assert.equal(doc.model_provider, 'dsh_switch_2')
+  assert.equal(doc.model_providers.other.name, 'a,b#c')
+  assert.equal(doc.model_providers.other.http_headers.X, 'a=b')
+  assert.equal(doc.model_providers.dsh_switch.name, 'reserved')
+  assert.equal(doc.features.goals, true)
+  assert.equal((read(config).match(/\[model_providers.dsh_switch_2\]/g) || []).length, 1)
+})
+
+test('model-only switches keep the matching env_key provider and its capabilities', async t => {
+  const { open, config } = await fixture(t)
+  const key = 'DSH_FIXTURE_ENV_2'
+  const prev = process.env[key]
+  process.env[key] = 'sample'
+  t.after(() => { if (prev === undefined) delete process.env[key]; else process.env[key] = prev })
+  const p = open()
+  p.fill('a', 'sample')
+  p.run('saveOnly')
+  await p.refresh()
+  const provider = 'model_provider="demo"\n[model_providers.demo]\nbase_url="https://api.example.test/v1"\nenv_key="' + key + '"\n[model_providers.demo.capabilities]\nexternal_web_access=true\n'
+  fs.writeFileSync(config, 'model="one"\n' + provider)
+  p.run('pick', { profile: 'a', model: 'two' })
+  assert.ok(read(config).includes(provider))
+  assert.doesNotMatch(read(config), /experimental_bearer_token|sample/)
+  assert.equal(p.data().modelTitle, 'two')
+})
+
+test('key references work after reload and cannot be reused for a changed endpoint', async t => {
+  const { open, config, dir, parse } = await fixture(t)
+  const p = open()
+  const key = 'only-for-this-test-0001'
+  p.fill('a', key)
+  p.run('saveForm')
+  await p.refresh()
+  const file = path.join(dir, 'a.toml')
+  const doc = parse(read(config))
+  const auth = doc.model_providers[doc.model_provider].auth
+  assert.ok(!read(config).includes(key))
+  assert.ok(!read(file).includes(key))
+  assert.equal(p.data().apiKey, '')
+  assert.equal(execFileSync(auth.command, auth.args, { encoding: 'utf8' }), key)
+  const store = path.dirname(auth.args[0])
+  assert.equal(fs.statSync(store).mode & 0o777, 0o700)
+  for (const name of fs.readdirSync(store)) {
+    assert.equal(fs.statSync(path.join(store, name)).mode & 0o777, 0o600)
+    assert.ok(!read(path.join(store, name)).includes(key))
+  }
+  p.run('loadActive')
+  assert.equal(p.data().apiKey, '')
+  p.fields({ baseUrl: 'https://other.test' })
+  assert.match(p.run('saveOnly')[0].toast, /API Key/)
+  fs.writeFileSync(file, read(file).replace('api.example.test', 'other.test'))
+  const calls = fetch.mock.callCount()
+  await p.refresh()
+  assert.equal(fetch.mock.callCount(), calls)
+  assert.throws(() => execFileSync(auth.command, [...auth.args.slice(0, 2), 'https://other.test']))
+})
+
+test('reconnect only targets a unique child of this host, including a node wrapper', async t => {
+  const { open } = await fixture(t)
+  const p = open()
+  const { readdirSync, readFileSync } = fs
+  const cmd = '/bin/codex\0app-server\0'
+  const simulated = {
+    101: [234, cmd],
+    102: [process.pid, 'node\0/pkg/codex.js\0app-server\0'],
+    103: [process.pid, cmd + 'proxy\0'],
+    104: [process.pid, 'node\0other.js\0app-server\0'],
+  }
+  t.mock.method(fs, 'readdirSync', (dir, ...rest) => dir === '/proc' ? Object.keys(simulated) : readdirSync(dir, ...rest))
+  t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    const match = String(file).match(/^\/proc\/(\d+)\/(cmdline|status)$/)
+    if (!match) return readFileSync(file, ...rest)
+    const [parent, command] = simulated[match[1]]
+    return match[2] === 'status' ? 'PPid:\t' + parent : command
+  })
+  p.run('saveContext')
+  simulated[105] = [102, cmd]
+  p.run('saveContext')
+  simulated[106] = [process.pid, cmd]
+  p.run('saveContext')
+  assert.deepEqual(process.kill.mock.calls.map(c => c.arguments), [[102, 'SIGTERM'], [105, 'SIGTERM']])
+})
+
+test('old cache upgrades on a note-only edit and separates custom header changes', async t => {
+  const { open, dir, cache } = await fixture(t, async () => new Response('', { status: 401 }))
+  fs.mkdirSync(dir, { recursive: true })
+  const src = 'api_key="example"\nbase_url="https://example.test"\nmodels=["static-m"]\n'
+  fs.writeFileSync(path.join(dir, 'a.toml'), src)
+  const entry = { source: createHash('sha256').update(src).digest('hex'), models: ['live'], checkedAt: Date.now() }
+  fs.writeFileSync(path.join(dir, '.models-cache.json'), JSON.stringify({ a: entry }))
+  const p = open()
+  const pasteText = 'model="static-m"\n[model_providers.demo]\nbase_url="https://example.test"\nexperimental_bearer_token="example"\n'
+  p.run('parseToml', { pasteText })
+  p.fields({ note: 'note' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.deepEqual(cache().a.models, ['live'])
+  assert.match(p.data().items[0].subtitle, /上次成功/)
+  p.run('parseToml', { pasteText: pasteText + 'http_headers = { X = "new" }' })
+  p.run('saveOnly')
+  await p.refresh()
+  assert.deepEqual(cache().a.models, [])
+  assert.match(p.data().items[0].subtitle, /本地备用/)
+})
+
+test('switching away invalidates a loaded profile draft but preserves its input', async t => {
+  const { open, dir } = await fixture(t)
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  p.fill('b')
+  p.run('saveOnly')
+  await p.refresh()
+  const file = path.join(dir, 'a.toml')
+  const before = read(file)
+  p.run('loadActive')
+  p.fields({ note: 'edit a' })
+  p.run('pick', { profile: 'b', model: 'two' })
+  assert.match(p.run('saveForm')[0].toast, /已变化/)
+  assert.equal(read(file), before)
+  assert.equal(p.data().note, 'edit a')
+  assert.equal(p.data().modelTitle, 'two')
+})
+
+test('missing local master key never silently replaces an existing credential store', async t => {
+  const { open, dir } = await fixture(t)
+  const p = open()
+  p.fill('a')
+  p.run('saveForm')
+  await p.refresh()
+  const master = path.join(process.env.HOME, '.local/share/dsh-go-codex-switch/master.key')
+  fs.renameSync(master, master + '.moved')
+  p.fill('b')
+  assert.match(p.run('saveOnly')[0].toast, /主密钥丢失/)
+  assert.ok(!fs.existsSync(master))
+  assert.ok(!fs.existsSync(path.join(dir, 'b.toml')))
+  fs.renameSync(master + '.moved', master)
+  p.run('refresh')
+  assert.equal(p.data().items.find(i => i.trailing === '当前').title, 'one')
 })
