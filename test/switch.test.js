@@ -94,9 +94,9 @@ test('switch keeps user settings, other providers and channels, writes distinct 
   fs.writeFileSync(config, before)
   const { run, fill, refresh } = open()
   fill('a')
-  run('saveForm')
+  await run('saveForm')
   await refresh()
-  run('pick', { profile: 'a', model: 'two' })
+  await run('pick', { profile: 'a', model: 'two' })
   const text = read(config)
   const doc = parse(text)
   assert.equal(doc.model, 'two')
@@ -124,7 +124,7 @@ test('manual and save refreshes share four slots and merge out-of-order writes',
     pending.push(() => resolve(response([headers.Authorization.split(' ')[1]])))
   }))
   const { fill, run, refresh } = open()
-  for (let i = 1; i <= 7; i++) { fill('key' + i); run('saveOnly') }
+  for (let i = 1; i <= 7; i++) { fill('key' + i); await run('saveOnly') }
   const all = refresh()
   assert.equal(pending.length, 4)
   for (let i = 0; i < 7; i++) {
@@ -142,10 +142,10 @@ test('rotation and deletion discard late results, including when saving and swit
   const { open, cache, config, parse } = await fixture(t, () => new Promise(resolve => pending.push(resolve)))
   const { fill, fields, run, data } = open()
   fill('same', 'old')
-  run('saveOnly')
+  await run('saveOnly')
   fill('same', 'new')
   fields({ defaultModel: 'changed' })
-  run('saveForm')
+  await run('saveForm')
   pending[1](response(['changed']))
   await tick()
   pending[0](response(['old']))
@@ -153,7 +153,7 @@ test('rotation and deletion discard late results, including when saving and swit
   assert.equal(parse(read(config)).model, 'changed')
   assert.deepEqual(cache().same.models, ['changed'])
   fields({ defaultModel: 'manual' })
-  run('saveForm')
+  await run('saveForm')
   assert.equal(parse(read(config)).model, 'manual')
   run('requestDelete', { profile: 'same' })
   run('doDelete', { profile: 'same' })
@@ -175,7 +175,7 @@ test('paste, load active and reimport preserve custom headers and isolate keys a
   const src = 'model="one"\n[model_providers.a]\nbase_url="https://api.example.test/v1"\n'
   const paste = text => { fields({ pasteText: text }); run('parseToml') }
   paste(src + 'experimental_bearer_token="first"\nhttp_headers={ "X-Test"="abc", "User-Agent"="old", originator="old" }')
-  run('saveForm')
+  await run('saveForm')
   await refresh()
   assert.equal(request.url, 'https://api.example.test/v1/models')
   assert.equal(request.headers['X-Test'], 'abc')
@@ -187,7 +187,7 @@ test('paste, load active and reimport preserve custom headers and isolate keys a
   assert.equal(other.data().apiKey, '')
   paste(src + 'experimental_bearer_token="second"')
   assert.equal(data().id, 'example-test-2')
-  run('saveOnly')
+  await run('saveOnly')
   await refresh()
   const active = data().items.filter(item => item.trailing === '当前')
   assert.equal(active.length, 1)
@@ -195,7 +195,7 @@ test('paste, load active and reimport preserve custom headers and isolate keys a
   assert.deepEqual(parse(read(path.join(dir, 'example-test.toml'))).models, [])
   paste(src + 'env_key="MISSING"')
   assert.equal(data().apiKey, '')
-  assert.match(run('saveOnly')[0].toast, /API Key/)
+  assert.match((await run('saveOnly'))[0].toast, /API Key/)
 })
 
 test('API errors retain last good models, respect backoff, and do not persist response bodies', async t => {
@@ -205,7 +205,7 @@ test('API errors retain last good models, respect backoff, and do not persist re
     : new Response('private response', { status: 403 }))
   const p = open()
   p.fill('a')
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await tick()
   await p.refresh()
   assert.deepEqual(cache().a.models, ['one', 'two'])
@@ -221,7 +221,7 @@ test('model pagination reaches the last model, manual fallback works offline', a
   const { run, fields, fill, data, refresh } = open()
   fill('p')
   fields({ modelsText: 'manual,one' })
-  run('saveOnly')
+  await run('saveOnly')
   assert.ok(data().items.some(i => i.title === 'manual'))
   await refresh()
   const seen = []
@@ -240,10 +240,10 @@ test('stale confirmation cannot remove a replaced profile', async t => {
   const { open, dir } = await fixture(t)
   const { run, fill, refresh } = open()
   fill('a')
-  run('saveOnly')
+  await run('saveOnly')
   run('requestDelete', { profile: 'a' })
   fill('a', 'replacement')
-  run('saveOnly')
+  await run('saveOnly')
   assert.match(run('doDelete', { profile: 'a' })[0].toast, /失效/)
   await refresh()
   assert.ok(fs.existsSync(path.join(dir, 'a.toml')))
@@ -256,7 +256,7 @@ test('malformed configuration is left intact and reports a partial save', async 
   fs.writeFileSync(config, before)
   const { run, fill, refresh } = open()
   fill('a')
-  assert.match(run('saveForm')[0].toast, /档位已保存，切换失败/)
+  assert.match((await run('saveForm'))[0].toast, /档位已保存，切换失败/)
   assert.equal(read(config), before)
   assert.ok(fs.existsSync(path.join(dir, 'a.toml')))
   await refresh()
@@ -273,10 +273,10 @@ test('repeated paste uses the latest payload, and changing hosts drops imported 
   run('parseToml', { pasteText: 'model="one"\n[model_providers.demo]\nbase_url="https://example.test"\nexperimental_bearer_token="sample"\nhttp_headers={"X-Custom"="example"}' })
   assert.equal(data().defaultModel, 'one')
   fields({ baseUrl: 'https://other.test/v1/' })
-  assert.match(run('saveOnly')[0].toast, /API Key/)
+  assert.match((await run('saveOnly'))[0].toast, /API Key/)
   assert.equal(request, undefined)
   fields({ apiKey: 'replacement' })
-  run('saveOnly')
+  await run('saveOnly')
   await refresh()
   assert.ok(!request.headers['X-Custom'])
   run('parseToml', { pasteText: 'model = "incomplete' })
@@ -289,7 +289,7 @@ test('search combines terms across group and model, resets pagination and leaves
   const p = open()
   p.fill('a')
   p.fields({ label: 'My Team', channel: '上海' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const other = open('other')
   p.run('changePage', { key: 'models', index: 1 })
@@ -312,7 +312,7 @@ test('model groups distinguish duplicate labels without exposing key hints or de
   for (const id of ['first', 'second']) {
     fill(id, 'long-sample-value-' + id)
     fields({ label: 'Work', channel: 'Team' })
-    run('saveOnly')
+    await run('saveOnly')
   }
   await refresh()
   assert.deepEqual(data().items.filter(row => row.icon === 'cloud').map(row => row.title), ['Team · Work · first', 'Team · Work · second'])
@@ -346,12 +346,12 @@ test('channel replaces the old imported label on all panel surfaces, including w
   for (const [id, channel] of [['first', '渠道甲'], ['second', '渠道乙']]) {
     fill(id)
     fields({ label: legacy, channel, defaultModel: 'gpt-6.1-sol' })
-    run('saveOnly')
+    await run('saveOnly')
   }
   const note = await refresh()
   assert.ok(!JSON.stringify(note).includes(legacy))
   const before = read(path.join(dir, 'second.toml'))
-  const effects = run('pick', { profile: 'second', model: 'gpt-6.3-astra' })
+  const effects = await run('pick', { profile: 'second', model: 'gpt-6.3-astra' })
   assert.match(effects[0].toast, /渠道乙/)
   assert.equal(data().modelTitle, 'gpt-6.3-astra')
   assert.equal(data().profileLabel, '渠道乙')
@@ -370,10 +370,10 @@ test('shared channels keep aliases or stable IDs even while filtering, then simp
   const { fill, fields, run, data, refresh } = open()
   fill('main')
   fields({ channel: 'Team', label: 'OpenAI·6.1-sol' })
-  run('saveForm')
+  await run('saveForm')
   fill('other')
   fields({ channel: 'Team', label: '测试' })
-  run('saveOnly')
+  await run('saveOnly')
   await refresh()
   assert.equal(data().profileLabel, 'Team · main')
   assert.equal(run('field_query', '测试')[0].patch.items[0].title, 'Team · 测试')
@@ -396,17 +396,17 @@ test('round-trip: loading the active profile preserves manual fallback models wh
   const p = open()
   p.fill('work')
   p.fields({ modelsText: 'one, two' })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   p.run('loadActive')
   p.fields({ note: 'edited' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const file = path.join(dir, 'work.toml')
   assert.deepEqual(parse(read(file)).models, ['one', 'two'])
   assert.ok(p.data().items.some(row => row.title === 'two'))
   p.fields({ modelsText: '' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.deepEqual(parse(read(file)).models, [])
 })
@@ -417,13 +417,13 @@ test('round-trip: load active honors the exact profile ID even when endpoint and
   for (const id of ['alpha', 'beta']) {
     p.fill(id, 'same')
     p.fields({ note: id, channel: id })
-    p.run('saveForm')
+    await p.run('saveForm')
   }
   await p.refresh()
   p.run('loadActive')
   assert.equal(p.data().id, 'beta')
   p.fields({ note: 'edited beta' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.equal(parse(read(path.join(dir, 'alpha.toml'))).note, 'alpha')
   assert.equal(parse(read(path.join(dir, 'beta.toml'))).note, 'edited beta')
@@ -438,7 +438,7 @@ test('round-trip: a profile using a full models URL stays selected after switchi
   ].join('\n'))
   const p = open()
   await p.refresh()
-  p.run('pick', { profile: 'team', model: 'two' })
+  await p.run('pick', { profile: 'team', model: 'two' })
   assert.equal(parse(read(config)).model_providers.dsh_switch.base_url, 'https://api.example.test/v1')
   assert.equal(p.data().profileLabel, '工作')
   assert.equal(p.data().items.find(i => i.trailing === '当前')?.title, 'two')
@@ -458,7 +458,7 @@ test('round-trip: a local env_key config is recognized as active without rewriti
   const p = open()
   p.fill('team', process.env[envName])
   p.fields({ channel: '工作' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const source = [
     'model="one"', 'model_provider="demo"', '[model_providers.demo]',
@@ -468,7 +468,7 @@ test('round-trip: a local env_key config is recognized as active without rewriti
   p.run('refresh')
   assert.equal(p.data().profileLabel, '工作')
   assert.equal(p.data().items.find(i => i.trailing === '当前')?.title, 'one')
-  p.run('pick', { profile: 'team', model: 'one' })
+  await p.run('pick', { profile: 'team', model: 'one' })
   assert.equal(read(config), source)
   p.run('parseToml', { pasteText: source })
   assert.equal(p.data().apiKey, '')
@@ -492,12 +492,12 @@ test('round-trip: open sessions see each other’s saved models without sharing 
   const b = open('b')
   b.fields({ id: 'draft', ctxWindowText: '100000', query: 'two' })
   a.fill('work')
-  a.run('saveForm')
+  await a.run('saveForm')
   await a.refresh()
   assert.equal(b.data().profileCount, '本机档位 · 1')
   assert.equal(b.data().modelTitle, 'one')
   assert.equal(b.data().items[1].title, 'two')
-  a.run('pick', { profile: 'work', model: 'two' })
+  await a.run('pick', { profile: 'work', model: 'two' })
   assert.equal(b.data().modelTitle, 'two')
   a.run('presetContext', { window: '400000', compact: '350000' })
   a.run('saveContext')
@@ -516,7 +516,7 @@ test('ambiguous unmarked profiles never select or overwrite the first match', as
   const p = open()
   for (const id of ['alpha', 'beta']) {
     p.fill(id, 'shared')
-    p.run('saveForm')
+    await p.run('saveForm')
   }
   await p.refresh()
   const unmarked = read(config).replace(/^# current_profile: beta\n/, '')
@@ -524,7 +524,7 @@ test('ambiguous unmarked profiles never select or overwrite the first match', as
   p.run('loadActive')
   assert.ok(!['alpha', 'beta'].includes(p.data().id))
   assert.equal(p.data().items.filter(i => i.trailing === '当前').length, 0)
-  p.run('pick', { profile: 'beta', model: 'one' })
+  await p.run('pick', { profile: 'beta', model: 'one' })
   assert.match(read(config), /^# current_profile: beta\n/)
   assert.equal(p.data().items.filter(i => i.trailing === '当前').length, 1)
 })
@@ -552,7 +552,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
     const { open, config, channels, parse } = await fixture(t)
     const p = open()
     p.fill('team')
-    p.run('saveOnly')
+    await p.run('saveOnly')
     await p.refresh()
     const before = 'model = "old"\n[features]\ngoals = false\n'
     const prefs = path.join(path.dirname(channels), 'prefs.json')
@@ -576,7 +576,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
       if (stage === 'backup rename' && to.startsWith(config + '.bak-')) throw new Error('EIO')
       return renameSync(from, to)
     })
-    const pick = () => p.run('pick', { profile: 'team', model: 'two' })[0].toast
+    const pick = async () => (await p.run('pick', { profile: 'team', model: 'two' }))[0].toast
     const checkFiles = count => {
       const dir = path.dirname(config)
       const files = fs.readdirSync(dir).filter(name => name.startsWith('config.toml.'))
@@ -587,7 +587,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
       }
       assert.equal(files.length, count)
     }
-    assert.match(pick(), stage.endsWith('rename') ? /EIO/ : /ENOSPC/)
+    assert.match(await pick(), stage.endsWith('rename') ? /EIO/ : /ENOSPC/)
     assert.equal(read(config), before)
     assert.equal(read(prefs), '{"model":"old","keep":true}')
     assert.equal(process.kill.mock.callCount(), 0)
@@ -595,7 +595,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
     checkFiles(completed)
     write.mock.restore()
     rename.mock.restore()
-    assert.match(pick(), /已切到/)
+    assert.match(await pick(), /已切到/)
     assert.equal(parse(read(config)).model, 'two')
     assert.deepEqual(JSON.parse(read(prefs)), { model: 'two', keep: true })
     assert.deepEqual(process.kill.mock.calls.map(c => c.arguments), [[987654, 'SIGTERM']])
@@ -611,7 +611,7 @@ test('suggested import ID skips files that cannot be parsed as profiles', async 
   fs.writeFileSync(broken, original)
   const p = open()
   p.run('parseToml', { pasteText: 'model="two"\n[model_providers.demo]\nbase_url="https://api.example.test"\nexperimental_bearer_token="sample"' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.equal(read(broken), original)
   assert.ok(fs.existsSync(path.join(dir, 'example-test-2.toml')))
@@ -622,15 +622,15 @@ test('editing a note after switching models preserves the saved profile default 
   const p = open()
   p.fill('team')
   p.fields({ modelsText: 'one, fallback' })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
-  p.run('pick', { profile: 'team', model: 'two' })
+  await p.run('pick', { profile: 'team', model: 'two' })
   p.run('loadActive')
   assert.equal(p.data().modelTitle, 'two')
   assert.equal(p.data().defaultModel, 'one')
   assert.equal(p.data().note, '')
   p.fields({ note: 'new note' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const profile = parse(read(path.join(dir, 'team.toml')))
   assert.equal(profile.note, 'new note')
@@ -638,7 +638,7 @@ test('editing a note after switching models preserves the saved profile default 
   assert.deepEqual(profile.models, ['one', 'fallback'])
   assert.equal(parse(read(config)).model, 'two')
   p.fields({ defaultModel: 'fallback' })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   assert.equal(parse(read(config)).model, 'fallback')
   assert.equal(parse(read(path.join(dir, 'team.toml'))).default_model, 'fallback')
@@ -654,14 +654,14 @@ test('an import cannot silently overwrite a profile added or edited by another p
     a.run('parseToml', { pasteText: source })
     b.run('parseToml', { pasteText: source })
     b.fields({ note })
-    b.run('saveOnly')
+    await b.run('saveOnly')
     await b.refresh()
-    assert.match(a.run('saveForm')[0].toast, /已变化/)
+    assert.match((await a.run('saveForm'))[0].toast, /已变化/)
     assert.equal(parse(read(file)).note, note)
     assert.equal(process.kill.mock.callCount(), 0)
   }
   b.fields({ note: 'third' })
-  b.run('saveOnly')
+  await b.run('saveOnly')
   await b.refresh()
   assert.equal(parse(read(file)).note, 'third')
 })
@@ -672,19 +672,19 @@ test('metadata edits survive HTTP 401 with cached remote models, key changes do 
   const p = open()
   p.fill('a')
   p.fields({ modelsText: 'static-m' })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   offline = true
   p.run('loadActive')
   p.fields({ note: 'edited' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.deepEqual(cache().a.models, ['live-a', 'live-b'])
   assert.match(cache().a.error, /401/)
   assert.ok(p.data().items.some(i => i.title === 'live-b'))
   assert.match(read(path.join(dir, 'a.toml')), /static-m/)
   p.fields({ apiKey: 'new-key' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.deepEqual(cache().a.models, [])
   assert.ok(p.data().items.some(i => i.title === 'static-m'))
@@ -710,7 +710,7 @@ test('closing the last subscriber resets search and pagination even after late e
   const { open } = await fixture(t, async () => response(Array.from({ length: 18 }, (_, i) => 'test-' + i)))
   const p = open()
   p.fill('a')
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   p.fields({ query: 'test' })
   p.run('changePage', { key: 'models', index: 1 })
@@ -729,7 +729,7 @@ test('DSH active connections block switching without clearing channels or claimi
   const { open, config, channels } = await fixture(t)
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const before = read(config)
   for (const baseUrl of ['http://127.0.0.1:1234/gw/test', 'https://example.test/v1']) {
@@ -738,7 +738,7 @@ test('DSH active connections block switching without clearing channels or claimi
     p.run('refresh')
     assert.match(p.data().profileLabel, /DSH/)
     assert.ok(!p.data().items.some(i => i.trailing === '当前'))
-    for (const model of ['one','two']) assert.match(p.run('pick', { profile: 'a', model })[0].toast, /DSH/)
+    for (const model of ['one','two']) assert.match((await p.run('pick', { profile: 'a', model }))[0].toast, /DSH/)
     assert.equal(read(config), before)
     assert.equal(read(channels), binding)
   }
@@ -748,15 +748,15 @@ test('editing an unrelated draft cannot overwrite a manually entered existing ID
   const { open, dir } = await fixture(t)
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   p.fill('b')
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const file = path.join(dir, 'b.toml')
   const before = read(file)
   p.run('loadActive')
   p.fields({ id: 'b', note: 'wrong' })
-  assert.match(p.run('saveOnly')[0].toast, /ID/)
+  assert.match((await p.run('saveOnly'))[0].toast, /ID/)
   assert.equal(read(file), before)
 })
 
@@ -767,7 +767,7 @@ test('switching providers preserves login settings and nested provider tables', 
   fs.writeFileSync(config, 'model_provider="OpenAI"\n' + provider)
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const doc = parse(read(config))
   assert.ok(read(config).includes(provider))
@@ -781,9 +781,9 @@ test('inline providers expand once and preserve unrelated strings, headers and s
   fs.writeFileSync(config, 'model_providers = { other = { name = "a,b#c", http_headers = { X = "a=b" } }, dsh_switch = { name="reserved" } }\n[features]\ngoals=true\n')
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
-  p.run('pick', { profile: 'a', model: 'two' })
+  await p.run('pick', { profile: 'a', model: 'two' })
   const doc = parse(read(config))
   assert.equal(doc.model_provider, 'dsh_switch_2')
   assert.equal(doc.model_providers.other.name, 'a,b#c')
@@ -801,11 +801,11 @@ test('model-only switches keep the matching env_key provider and its capabilitie
   t.after(() => { if (prev === undefined) delete process.env[key]; else process.env[key] = prev })
   const p = open()
   p.fill('a', 'sample')
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const provider = 'model_provider="demo"\n[model_providers.demo]\nbase_url="https://api.example.test/v1"\nenv_key="' + key + '"\n[model_providers.demo.capabilities]\nexternal_web_access=true\n'
   fs.writeFileSync(config, 'model="one"\n' + provider)
-  p.run('pick', { profile: 'a', model: 'two' })
+  await p.run('pick', { profile: 'a', model: 'two' })
   assert.ok(read(config).includes(provider))
   assert.doesNotMatch(read(config), /experimental_bearer_token|sample/)
   assert.equal(p.data().modelTitle, 'two')
@@ -816,7 +816,7 @@ test('key references work after reload and cannot be reused for a changed endpoi
   const p = open()
   const key = 'only-for-this-test-0001'
   p.fill('a', key)
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const file = path.join(dir, 'a.toml')
   const doc = parse(read(config))
@@ -834,7 +834,7 @@ test('key references work after reload and cannot be reused for a changed endpoi
   p.run('loadActive')
   assert.equal(p.data().apiKey, '')
   p.fields({ baseUrl: 'https://other.test' })
-  assert.match(p.run('saveOnly')[0].toast, /API Key/)
+  assert.match((await p.run('saveOnly'))[0].toast, /API Key/)
   fs.writeFileSync(file, read(file).replace('api.example.test', 'other.test'))
   const calls = fetch.mock.callCount()
   await p.refresh()
@@ -879,12 +879,12 @@ test('old cache upgrades on a note-only edit and separates custom header changes
   const pasteText = 'model="static-m"\n[model_providers.demo]\nbase_url="https://example.test"\nexperimental_bearer_token="example"\n'
   p.run('parseToml', { pasteText })
   p.fields({ note: 'note' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.deepEqual(cache().a.models, ['live'])
   assert.match(p.data().items[0].subtitle, /上次成功/)
   p.run('parseToml', { pasteText: pasteText + 'http_headers = { X = "new" }' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.deepEqual(cache().a.models, [])
   assert.match(p.data().items[0].subtitle, /本地备用/)
@@ -894,16 +894,16 @@ test('switching away invalidates a loaded profile draft but preserves its input'
   const { open, dir } = await fixture(t)
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   p.fill('b')
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const file = path.join(dir, 'a.toml')
   const before = read(file)
   p.run('loadActive')
   p.fields({ note: 'edit a' })
-  p.run('pick', { profile: 'b', model: 'two' })
-  assert.match(p.run('saveForm')[0].toast, /已变化/)
+  await p.run('pick', { profile: 'b', model: 'two' })
+  assert.match((await p.run('saveForm'))[0].toast, /已变化/)
   assert.equal(read(file), before)
   assert.equal(p.data().note, 'edit a')
   assert.equal(p.data().modelTitle, 'two')
@@ -913,12 +913,12 @@ test('missing local master key never silently replaces an existing credential st
   const { open, dir } = await fixture(t)
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const master = path.join(process.env.HOME, '.local/share/dsh-go-codex-switch/master.key')
   fs.renameSync(master, master + '.moved')
   p.fill('b')
-  assert.match(p.run('saveOnly')[0].toast, /主密钥丢失/)
+  assert.match((await p.run('saveOnly'))[0].toast, /主密钥丢失/)
   assert.ok(!fs.existsSync(master))
   assert.ok(!fs.existsSync(path.join(dir, 'b.toml')))
   fs.renameSync(master + '.moved', master)
@@ -937,9 +937,9 @@ test('dotted inline providers reserve their name and stay valid across switches'
   fs.writeFileSync(config, 'model_providers = { dsh_switch.name="team", dsh_switch.base_url="https://team.test/v1" }')
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
-  p.run('pick', { profile: 'a', model: 'two' })
+  await p.run('pick', { profile: 'a', model: 'two' })
   const doc = parse(read(config))
   assert.equal(doc.model_provider, 'dsh_switch_2')
   assert.equal(doc.model_providers.dsh_switch.name, 'team')
@@ -954,7 +954,7 @@ test('duplicate fields prevent context writes and switching without leaking inpu
   const p = open()
   p.fill('a')
   for (const action of ['saveForm', 'saveContext']) {
-    const msg = p.run(action)[0].toast
+    const msg = (await p.run(action))[0].toast
     assert.match(msg, /失败/)
     assert.doesNotMatch(msg, /private-value/)
     assert.equal(read(config), original)
@@ -967,7 +967,7 @@ test('explicit headers survive editing the suggested ID', async t => {
   const p = open()
   p.run('parseToml', { pasteText: projectConfig('A') })
   p.fields({ id: 'mine' })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   assert.equal(parse(read(path.join(dir, 'mine.toml'))).extra_headers['X-Project'], 'A')
   assert.equal(parse(read(config)).model_providers.dsh_switch.http_headers['X-Project'], 'A')
@@ -977,14 +977,14 @@ test('header changes invalidate selection and apply on the same model', async t 
   const { open, config, parse } = await fixture(t)
   const p = open()
   p.run('parseToml', { pasteText: projectConfig('A') })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   p.run('parseToml', { pasteText: projectConfig('B') })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.equal(p.data().profileCount, '本机档位 · 1')
   assert.ok(!p.data().items.some(row => row.trailing === '当前'))
-  p.run('pick', { profile: p.data().id, model: 'one' })
+  await p.run('pick', { profile: p.data().id, model: 'one' })
   assert.equal(parse(read(config)).model_providers.dsh_switch.http_headers['X-Project'], 'B')
   assert.ok(p.data().items.some(row => row.trailing === '当前'))
 })
@@ -997,11 +997,11 @@ test('env provider reuse requires equivalent headers, ignoring name casing', asy
   t.after(() => { if (prev === undefined) delete process.env[name]; else process.env[name] = prev })
   process.env[name] = 'sample'
   p.run('parseToml', { pasteText: projectConfig('B') })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   for (const project of ['B', 'A']) {
     fs.writeFileSync(config, projectConfig(project, 'env_key="' + name + '"').replace('X-Project', 'x-project'))
-    p.run('pick', { profile: p.data().id, model: 'two' })
+    await p.run('pick', { profile: p.data().id, model: 'two' })
     const doc = parse(read(config))
     assert.equal(doc.model_provider, project === 'B' ? 'demo' : 'dsh_switch')
     assert.equal(doc.model_providers.demo.http_headers['x-project'], project)
@@ -1019,17 +1019,17 @@ test('prefs errors are visible and recover by picking the same model without rew
     if (to === prefs) throw new Error('EIO')
     return rename(from, to)
   })
-  assert.match(p.run('saveForm')[0].toast, /偏好/)
+  assert.match((await p.run('saveForm'))[0].toast, /偏好/)
   await p.refresh()
   assert.equal(process.kill.mock.callCount(), 0)
   assert.equal(JSON.parse(read(prefs)).model, 'old')
   assert.ok(!p.data().items.some(row => row.trailing === '当前'))
-  const pick = () => p.run('pick', { profile: 'a', model: 'one' })[0].toast
-  assert.match(pick(), /偏好/)
+  const pick = async () => (await p.run('pick', { profile: 'a', model: 'one' }))[0].toast
+  assert.match(await pick(), /偏好/)
   failure.mock.restore()
-  assert.match(pick(), /同步/)
+  assert.match(await pick(), /同步/)
   assert.deepEqual(JSON.parse(read(prefs)), { model: 'one', keep: true })
-  assert.match(pick(), /已在使用/)
+  assert.match(await pick(), /已在使用/)
   assert.ok(!fs.readdirSync(path.dirname(config)).some(name => name.startsWith('config.toml.bak-')))
 })
 
@@ -1041,14 +1041,14 @@ test('legacy model switches reuse credentials while leaving legacy files alone',
   fs.writeFileSync(path.join(dir, 'b.toml'), original.replace('sample', 'second'))
   const p = open()
   await p.refresh()
-  const pick = (profile, model) => {
-    p.run('pick', { profile, model })
+  const pick = async (profile, model) => {
+    await p.run('pick', { profile, model })
     return parse(read(config)).model_providers.dsh_switch.auth.args
   }
-  const [helper, ref] = pick('a', 'one')
-  assert.equal(pick('a', 'two')[1], ref)
-  assert.notEqual(pick('b', 'two')[1], ref)
-  assert.equal(pick('a', 'one')[1], ref)
+  const [helper, ref] = await pick('a', 'one')
+  assert.equal(((await pick('a', 'two')))[1], ref)
+  assert.notEqual(((await pick('b', 'two')))[1], ref)
+  assert.equal(((await pick('a', 'one')))[1], ref)
   assert.equal(read(path.join(dir, 'a.toml')), original)
   assert.equal(fs.readdirSync(path.dirname(helper)).filter(f => f.endsWith('.bin')).length, 2)
 })
@@ -1057,7 +1057,7 @@ test('cleanup protects config, backups, trash, profiles and recent keys and rech
   const { open, dir, config, parse } = await fixture(t)
   const p = open()
   p.fill('a')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const [helper, active] = parse(read(config)).model_providers.dsh_switch.auth.args
   const root = path.dirname(helper)
@@ -1111,16 +1111,16 @@ test('invalid prefs remain untouched, with a retry after repair', async t => {
   const file = path.join(path.dirname(channels), 'prefs.json')
   const p = open()
   p.fill('a')
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
-  const pick = () => p.run('pick', { profile: 'a', model: 'two' })[0].toast
+  const pick = async () => (await p.run('pick', { profile: 'a', model: 'two' }))[0].toast
   for (const source of ['{', '[]', 'null']) {
     fs.writeFileSync(file, source)
-    assert.match(pick(), /偏好/)
+    assert.match(await pick(), /偏好/)
     assert.equal(read(file), source)
   }
   fs.writeFileSync(file, '{}')
-  assert.match(pick(), /同步/)
+  assert.match(await pick(), /同步/)
   assert.equal(JSON.parse(read(file)).model, 'two')
 })
 
@@ -1128,7 +1128,7 @@ test('custom homes isolate both config and preferences and protect default-home 
   const { open, config, channels, parse } = await fixture(t, undefined, true)
   const p = open()
   p.fill('work')
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const [helper] = parse(read(config)).model_providers.dsh_switch.auth.args
   const prefs = path.join(path.dirname(channels), 'prefs.json')
@@ -1149,18 +1149,18 @@ test('explicitly empty pasted headers clear old values, copied profiles do not i
   const { open, dir, parse } = await fixture(t)
   const p = open()
   p.run('parseToml', { pasteText: projectConfig('A') })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const original = p.data().id
   p.run('loadActive')
   p.fields({ id: 'copy', apiKey: 'other' })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   const headers = id => parse(read(path.join(dir, id + '.toml'))).extra_headers
   assert.deepEqual(Object.keys(headers('copy')), [])
   assert.equal(headers(original)['X-Project'], 'A')
   p.run('parseToml', { pasteText: projectConfig('A').replace('{"X-Project"="A"}', '{}') })
-  p.run('saveOnly')
+  await p.run('saveOnly')
   await p.refresh()
   assert.deepEqual(Object.keys(headers(original)), [])
 })
@@ -1170,7 +1170,7 @@ test('a malformed cache falls back to local models and a missing helper is reins
   const p = open()
   p.fill('work')
   p.fields({ modelsText: 'fallback' })
-  p.run('saveForm')
+  await p.run('saveForm')
   await p.refresh()
   const [helper] = parse(read(config)).model_providers.dsh_switch.auth.args
   fs.unlinkSync(helper)
@@ -1179,7 +1179,7 @@ test('a malformed cache falls back to local models and a missing helper is reins
   fs.writeFileSync(path.join(dir, '.models-cache.json'), JSON.stringify(data))
   p.run('refresh')
   assert.ok(p.data().items.some(i => i.title === 'fallback'))
-  p.run('pick', { profile: 'work', model: 'fallback' })
+  await p.run('pick', { profile: 'work', model: 'fallback' })
   assert.ok(fs.existsSync(helper))
   assert.equal(parse(read(config)).model, 'fallback')
 })
@@ -1201,7 +1201,7 @@ test('plugin release check is manual, compares numeric versions and only opens t
   assert.equal(fetch.mock.callCount(), 0)
   assert.ok(p.data().pluginUpdateStatus.includes(pluginVersion))
   const cli = p.data().updateStatus
-  const check = async () => (await p.run('checkPluginUpdate').result())[0].patch.pluginUpdateStatus
+  const check = async () => ((await p.run('checkPluginUpdate').result()))[0].patch.pluginUpdateStatus
   assert.match(await check(), /发现新版 v100.10.0/)
   version = pluginVersion
   assert.match(await check(), /已是最新/)
@@ -1222,7 +1222,7 @@ test('plugin check falls back to API, rejects unstable tags, and reports access 
     return api()
   })
   const p = open()
-  const check = async () => (await p.run('checkPluginUpdate').result())[0].patch.pluginUpdateStatus
+  const check = async () => ((await p.run('checkPluginUpdate').result()))[0].patch.pluginUpdateStatus
   assert.match(await check(), /发现新版 v999.2.0/)
   for (const data of [{ tag_name: 'v999.0.0-beta' }, { tag_name: 'v999.0.0', draft: true },
     { tag_name: 'v999.0.0', prerelease: true }, { tag_name: 'arbitrary text' }]) {
@@ -1252,4 +1252,108 @@ test('cancelled or out-of-order checks do not overwrite the last result', async 
   controller.abort()
   assert.deepEqual(await check(controller.signal), [])
   assert.match(p.data().pluginUpdateStatus, /99[.]10[.]0/)
+})
+
+test('switching inside an open conversation updates its thread binding and in-memory model', async t => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { open, dir, config } = await fixture(t)
+  fs.mkdirSync(path.dirname(config), { recursive: true })
+  fs.writeFileSync(config, 'model_provider = "OpenAI"\nmodel = "old-model"\n[model_providers.OpenAI]\nname = "OpenAI"\nbase_url = "https://old.example.com/v1"\nwire_api = "responses"\nrequires_openai_auth = false\n')
+  const tid = '01a2c9fe-44b8-7893-b423-348762df5152'
+  const dbFile = path.join(path.dirname(config), 'state_5.sqlite')
+  const db = new DatabaseSync(dbFile)
+  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, model_provider TEXT, updated_at_ms INTEGER, updated_at INTEGER)')
+  db.prepare('INSERT INTO threads (id, model, model_provider) VALUES (?, ?, ?)').run(tid, 'old-model', 'OpenAI')
+  db.close()
+
+  // Mock Cordis context with a temporary owner child-context boundary
+  const calls = []
+  const rootCtx = {
+    get: (name) => name === 'dshGoAgents' ? rootCtx.service : undefined,
+    extend: (extra) => ({ ...rootCtx, extra, get: (n) => n === 'dshGoAgents' ? rootCtx.serviceFor(extra) : undefined }),
+    serviceFor(extra) {
+      return {
+        call: async (req) => {
+          calls.push({ req, peerKind: extra?.invocation?.peer?.principal?.kind })
+          const prefsFile = path.join(path.dirname(config), '..', '.dsh/dsh-go/agents/backends/codex/prefs.json')
+          fs.mkdirSync(path.dirname(prefsFile), { recursive: true })
+          fs.writeFileSync(prefsFile, JSON.stringify({ model: req.model }))
+          return { ok: true, result: { kind: 'switched' } }
+        },
+      }
+    },
+  }
+  let panel
+  const plugin = await import('../lib/index.js?thread-switch')
+  const pluginCtx = {
+    get: (n) => rootCtx.get(n),
+    extend: (x) => rootCtx.extend(x),
+    dshGo: { panel: (_, def) => { panel = def }, strip() {}, on() {} },
+  }
+  rootCtx.service = {
+    call: async (req) => {
+      calls.push({ req, peerKind: rootCtx.lastPeer })
+      const prefsFile = path.join(path.dirname(config), '..', '.dsh/dsh-go/agents/backends/codex/prefs.json')
+      fs.mkdirSync(path.dirname(prefsFile), { recursive: true })
+      fs.writeFileSync(prefsFile, JSON.stringify({ model: req.model }))
+      return { ok: true, result: { kind: 'switched' } }
+    },
+  }
+  rootCtx.serviceFor = (extra) => ({ call: (req) => { rootCtx.lastPeer = extra?.invocation?.peer?.principal?.kind; return rootCtx.service.call(req) } })
+  plugin.apply({ ...pluginCtx, inject: (_, fn) => fn(pluginCtx) })
+  const scope = { sessionId: 'codex/' + tid, backend: 'codex' }
+  const stop = panel.data(scope, () => {})
+  t.after(() => { stop(); try { fs.rmSync(dbFile, { force: true }) } catch {} })
+
+  // Seed a profile and switch inside this open thread
+  const formScope = scope
+  for (const [k, v] of [['id', 'newchan'], ['baseUrl', 'https://new.example.com/v1'], ['apiKey', 'sk-newkey'], ['defaultModel', 'new-model']]) {
+    panel.actions['field_' + k](formScope, { action: 'field_' + k, value: v })
+  }
+  await panel.actions.saveForm(formScope, { action: 'saveForm' })
+
+  // 1. Thread binding in SQLite now points to the new model & new provider table
+  const db2 = new DatabaseSync(dbFile)
+  const row = db2.prepare('SELECT model, model_provider FROM threads WHERE id = ?').get(tid)
+  db2.close()
+  const cfgText = read(config)
+  assert.equal(row.model, 'new-model')
+  assert.equal(row.model_provider, plugin.parseTomlSubset(cfgText).model_provider)
+
+  // 2. Host in-memory model update was invoked via a scoped owner peer
+  assert.ok(calls.length >= 1)
+  assert.equal(calls[0].peerKind, 'owner')
+  assert.equal(calls[0].req.op, 'model')
+  assert.equal(calls[0].req.model, 'new-model')
+  assert.equal(calls[0].req.key, 'codex/' + tid)
+})
+
+test('switching outside a live conversation degrades safely without modifying unrelated threads', async t => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { open, dir, config } = await fixture(t)
+  fs.mkdirSync(path.dirname(config), { recursive: true })
+  fs.writeFileSync(config, 'model_provider = "OpenAI"\nmodel = "old-model"\n')
+  const tid = '11111111-2222-3333-4444-555555555555'
+  const dbFile = path.join(path.dirname(config), 'state_5.sqlite')
+  const db = new DatabaseSync(dbFile)
+  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, model_provider TEXT)')
+  db.prepare('INSERT INTO threads (id, model, model_provider) VALUES (?, ?, ?)').run(tid, 'other-model', 'OpenAI')
+  db.close()
+  t.after(() => { try { fs.rmSync(dbFile, { force: true }) } catch {} })
+
+  let panel
+  const plugin = await import('../lib/index.js?degrade-switch')
+  plugin.apply({ inject: (_, fn) => fn({ dshGo: { panel: (_, def) => { panel = def }, strip() {}, on() {} } }) })
+  const scope = { sessionId: 'some-other-session', backend: 'dsh' }
+  const stop = panel.data(scope, () => {})
+  t.after(stop)
+  for (const [k, v] of [['id', 'p1'], ['baseUrl', 'https://p1.example.com/v1'], ['apiKey', 'sk-1'], ['defaultModel', 'm-p1']]) {
+    panel.actions['field_' + k](scope, { action: 'field_' + k, value: v })
+  }
+  await panel.actions.saveForm(scope, { action: 'saveForm' })
+
+  const db2 = new DatabaseSync(dbFile)
+  const row = db2.prepare('SELECT model FROM threads WHERE id = ?').get(tid)
+  db2.close()
+  assert.equal(row.model, 'other-model')
 })

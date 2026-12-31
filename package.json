@@ -1,10 +1,16 @@
 {
   "name": "dsh-go-codex-switch",
-  "version": "1.3.0",
-  "scripts": { "test": "node --test" },
+  "version": "1.4.0",
+  "scripts": {
+    "test": "node --test"
+  },
   "private": false,
-  "dependencies": { "smol-toml": "1.9.1" },
-  "bundleDependencies": ["smol-toml"],
+  "dependencies": {
+    "smol-toml": "1.9.1"
+  },
+  "bundleDependencies": [
+    "smol-toml"
+  ],
   "description": "Codex CLI provider/model/context switcher for DSH Go native UI (dsh-go & Codex CLI only).",
   "license": "MIT",
   "type": "module",
@@ -32,17 +38,52 @@
   "dshGo": {
     "v": 1,
     "minApp": "2.3.3",
-    "title": { "zh": "Codex 通道切换", "en": "Codex Switch" },
+    "title": {
+      "zh": "Codex 通道切换",
+      "en": "Codex Switch"
+    },
     "icon": "refresh",
     "contributes": {
       "composer.actions": [
-        { "id": "open-switcher", "label": { "zh": "切模型", "en": "Switch" }, "icon": "refresh", "backends": ["*"] }
+        {
+          "id": "open-switcher",
+          "label": {
+            "zh": "切模型",
+            "en": "Switch"
+          },
+          "icon": "refresh",
+          "backends": [
+            "*"
+          ]
+        }
       ],
       "composer.strip": [
-        { "id": "current-model", "icon": "model", "panel": "switcher", "backends": ["*"] }
+        {
+          "id": "current-model",
+          "icon": "model",
+          "panel": "switcher",
+          "backends": [
+            "*"
+          ]
+        }
       ],
       "panels": [
-        { "id": "switcher", "title": { "zh": "切换 Codex 模型", "en": "Switch model" }, "icon": "model", "presentation": "sheet", "placement": ["plugin", "features"], "backends": ["*"] }
+        {
+          "id": "switcher",
+          "title": {
+            "zh": "切换 Codex 模型",
+            "en": "Switch model"
+          },
+          "icon": "model",
+          "presentation": "sheet",
+          "placement": [
+            "plugin",
+            "features"
+          ],
+          "backends": [
+            "*"
+          ]
+        }
       ]
     }
   }

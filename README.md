@@ -4,7 +4,7 @@
 > - **仅支持 [dsh-go](https://github.com/ccch1mneyyy/dsh-Go)**（基于 DSH Go 手机 App 原生界面协议 `ctx.dshGo` / `dshGo` 清单绘制胶囊、状态条与面板）。不适用于 DSH Web 网页版、桌面版或 Claude Code 的界面。
 > - **仅适用于 Codex CLI**（读写 `~/.codex/config.toml`、`~/.codex/providers/*.toml` 并重启 `codex app-server`）。不适用于 Claude Code、Gemini CLI 或其他 Agent 的配置管理。
 
-在 DSH Go 手机原生界面中**一键切换 Codex CLI 的 API Key 档位、模型、默认上下文窗口，并检测/升级 Codex CLI 版本**。切换会尝试重连后端。已有会话可能仍使用原模型，建议新建对话验证。
+在 DSH Go 手机原生界面中**一键切换 Codex CLI 的 API Key 档位、模型、默认上下文窗口，并检测/升级 Codex CLI 版本**。切换会自动同步当前已开对话的渠道与模型并重连后端（保留对话历史），无需手动新建对话。
 
 从 v1.3.0 开始，在「设置 → Codex 通道切换插件」点「检查插件更新」，即可比较已安装版本与 GitHub 最新正式版。点「打开发行页」查看更新说明和下载插件。检查仅在手动点击时联网，不会安装软件或发送档位配置。
 
@@ -13,10 +13,10 @@
 **推荐下载 [GitHub Release 的 .tgz 安装包](https://github.com/AsukaYaka/dsh-go-codex-switch/releases/latest)**，安装包已内置 `smol-toml`，无需另装该依赖。请在 **Assets** 中选择文件名以 `.tgz` 结尾的附件。`.sha256` 是校验文件，`Source code (zip)` 和 `Source code (tar.gz)` 是源码压缩包。
 
 1. 确认 DSH Go 引擎所在环境已安装 Codex CLI，可运行 `codex` 命令。
-2. 下载 [dsh-go-codex-switch-1.3.0.tgz](https://github.com/AsukaYaka/dsh-go-codex-switch/releases/download/v1.3.0/dsh-go-codex-switch-1.3.0.tgz)，无需解压。在引擎终端进入下载目录，执行以下命令。更新时请替换为实际下载的文件名。
+2. 下载 [dsh-go-codex-switch-1.4.0.tgz](https://github.com/AsukaYaka/dsh-go-codex-switch/releases/download/v1.3.0/dsh-go-codex-switch-1.4.0.tgz)，无需解压。在引擎终端进入下载目录，执行以下命令。更新时请替换为实际下载的文件名。
 
    ```sh
-   dsh plugin --profile web add ./dsh-go-codex-switch-1.3.0.tgz
+   dsh plugin --profile web add ./dsh-go-codex-switch-1.4.0.tgz
    ```
 
 3. 在 App 的「引擎」页重启引擎，打开对话，确认输入框上方出现「切模型」。
@@ -40,6 +40,8 @@ npm ci --ignore-scripts && dsh plugin --profile web add "$PWD"
 </details>
 
 ## ✨ 功能特性
+
+0. **已开对话自动切换（无需新建会话）**：在对话中点选新模型时，插件会依次同步宿主内存中的会话模型、更新 `config.toml` 的 provider 表、写入本机 `state_5.sqlite` 中该线程的模型与服务商绑定并重连 `codex app-server`。重连后会话保留完整历史并使用新渠道与新模型；若从非对话页打开面板（无法确定具体会话），自动降级为常规配置切换。
 
 1. **输入框上方实时状态条**：显示当前生效的 `渠道 · 模型`（如 `工作·GPT-6.1-sol`）。
 2. **快速切换（默认首页 · 按渠道分组 · 实时拉取模型）**
