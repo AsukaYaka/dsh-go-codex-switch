@@ -320,3 +320,56 @@ test('context card reflects saved values while preset highlights reflect the dra
   assert.equal(data().contextLabel, '256K 上下文')
   assert.ok(run('field_compactLimitText', '220000')[0].patch.ctxPresets.every(p => !p.icon))
 })
+
+test('channel replaces the old imported label on all panel surfaces, including when a refresh fails', async t => {
+  const { open, dir } = await fixture(t, async (_, options) =>
+    options.headers.Authorization === 'Bearer first' ? new Response('', { status: 503 }) : response(['gpt-6.3-astra']))
+  const { fill, fields, run, data, refresh } = open()
+  const legacy = 'OpenAI·6.1-sol'
+  for (const [id, channel] of [['first', '渠道甲'], ['second', '渠道乙']]) {
+    fill(id)
+    fields({ label: legacy, channel, defaultModel: 'gpt-6.1-sol' })
+    run('saveOnly')
+  }
+  const note = await refresh()
+  assert.ok(!JSON.stringify(note).includes(legacy))
+  const before = read(path.join(dir, 'second.toml'))
+  const effects = run('pick', { profile: 'second', model: 'gpt-6.3-astra' })
+  assert.match(effects[0].toast, /渠道乙/)
+  assert.equal(data().modelTitle, 'gpt-6.3-astra')
+  assert.equal(data().profileLabel, '渠道乙')
+  assert.equal(data().items.find(x => x.icon === 'cloud').title, '渠道乙')
+  assert.equal(data().items.find(x => x.icon === 'warning').title, '渠道甲')
+  assert.deepEqual(data().deleteList.map(i => i.title).sort(), ['渠道乙', '渠道甲'].sort())
+  assert.ok(data().deleteList.every(i => !i.subtitle.includes(i.title)))
+  assert.equal(run('field_query', '6.1-sol')[0].patch.items.filter(i => i.action?.id === 'pick').length, 1)
+  run('requestDelete', { profile: 'second' })
+  assert.ok(data().deleteList.some(row => row.title === '保留「渠道乙」'))
+  assert.equal(read(path.join(dir, 'second.toml')), before)
+})
+
+test('shared channels keep aliases or stable IDs even while filtering, then simplify after removal', async t => {
+  const { open } = await fixture(t)
+  const { fill, fields, run, data, refresh } = open()
+  fill('main')
+  fields({ channel: 'Team', label: 'OpenAI·6.1-sol' })
+  run('saveForm')
+  fill('other')
+  fields({ channel: 'Team', label: '测试' })
+  run('saveOnly')
+  await refresh()
+  assert.equal(data().profileLabel, 'Team · main')
+  assert.equal(run('field_query', '测试')[0].patch.items[0].title, 'Team · 测试')
+  run('requestDelete', { profile: 'other' })
+  run('doDelete', { profile: 'other' })
+  assert.equal(data().profileLabel, 'Team')
+  assert.equal(data().deleteList[0].title, 'Team')
+})
+
+test('new imports do not generate a provider and model alias', async t => {
+  const { open } = await fixture(t)
+  const { run, data } = open()
+  run('parseToml', { pasteText: 'model="gpt-6.1-sol"\n[model_providers.OpenAI]\nbase_url="https://example.test"\nexperimental_bearer_token="demo"' })
+  assert.equal(data().label, '')
+  assert.equal(data().defaultModel, 'gpt-6.1-sol')
+})
