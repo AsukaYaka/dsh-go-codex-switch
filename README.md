@@ -8,6 +8,37 @@
 
 从 v1.3.0 开始，在「设置 → Codex 通道切换插件」点「检查插件更新」，即可比较已安装版本与 GitHub 最新正式版。点「打开发行页」查看更新说明和下载插件。检查仅在手动点击时联网，不会安装软件或发送档位配置。
 
+## 📥 安装与更新
+
+**推荐下载 [GitHub Release 的 .tgz 安装包](https://github.com/AsukaYaka/dsh-go-codex-switch/releases/latest)**，安装包已内置 `smol-toml`，无需另装该依赖。请在 **Assets** 中选择文件名以 `.tgz` 结尾的附件。`.sha256` 是校验文件，`Source code (zip)` 和 `Source code (tar.gz)` 是源码压缩包。
+
+1. 确认 DSH Go 引擎所在环境已安装 Codex CLI，可运行 `codex` 命令。
+2. 下载 [dsh-go-codex-switch-1.3.0.tgz](https://github.com/AsukaYaka/dsh-go-codex-switch/releases/download/v1.3.0/dsh-go-codex-switch-1.3.0.tgz)，无需解压。在引擎终端进入下载目录，执行以下命令。更新时请替换为实际下载的文件名。
+
+   ```sh
+   dsh plugin --profile web add ./dsh-go-codex-switch-1.3.0.tgz
+   ```
+
+3. 在 App 的「引擎」页重启引擎，打开对话，确认输入框上方出现「切模型」。
+
+**遇到 `Cannot find package 'smol-toml'`？** 从仓库或源码目录直接加载时，运行环境可能没有安装依赖。请按上面的步骤改用 Release 安装包并重启引擎。无需删除已有档位和凭据。
+
+<details>
+<summary>开发者选项 · 从源码目录加载</summary>
+
+Git 仓库和 GitHub 自动生成的源码压缩包不包含 `node_modules`。请在引擎所在环境中先安装锁定的依赖，再添加本地目录。已有克隆时从进入项目目录开始执行。
+
+```sh
+mkdir -p "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins"
+git clone https://github.com/AsukaYaka/dsh-go-codex-switch.git "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/dsh-go-codex-switch"
+cd "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/dsh-go-codex-switch" &&
+npm ci --ignore-scripts && dsh plugin --profile web add "$PWD"
+```
+
+安装后重启引擎。更新源码后如果锁文件发生变化，请重新执行 `npm ci --ignore-scripts`。
+
+</details>
+
 ## ✨ 功能特性
 
 1. **输入框上方实时状态条**：显示当前生效的 `渠道 · 模型`（如 `工作·GPT-6.1-sol`）。
@@ -32,35 +63,9 @@
    - 新保存的 API Key 在本机加密，档位使用 `key_ref`，Codex 通过 `auth.command` 读取凭据。需使用支持此设置的 Codex CLI，已验证 0.180.0。只读取旧版 `api_key` 的工具不兼容。
    - 面板列表只显示 Key 的首尾打码摘要（如 `sk-65b…a196`），不在界面上明文列出完整密钥。
 
-## 📥 安装
-
-> 前置条件：你的环境是 **dsh-go**（手机 App 本机引擎或带有 dsh-go 桥接的兼容环境），且已在该环境安装好 **Codex CLI**（`codex` 命令可用）。
-
-方式一，下载 [GitHub Release](https://github.com/AsukaYaka/dsh-go-codex-switch/releases) 中的安装包，在下载目录执行以下命令。四页布局从 v1.2.0 开始提供。
-
-```sh
-dsh plugin --profile web add ./dsh-go-codex-switch-1.3.0.tgz
-```
-
-使用新版安装包更新时也执行上面的命令，随后重启引擎。
-
-方式二：通过 GitHub 仓库安装（在引擎所在的终端执行）：
-```sh
-dsh plugin --profile web add github:AsukaYaka/dsh-go-codex-switch
-```
-
-方式三：克隆到 `$DSH_HOME/dsh-go/plugins/` 下用本地路径安装（官方推荐目录，重置引擎时保留）：
-```sh
-mkdir -p "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins"
-git clone https://github.com/AsukaYaka/dsh-go-codex-switch.git "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/dsh-go-codex-switch"
-dsh plugin --profile web add "${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/dsh-go-codex-switch"
-```
-
-源码安装需要安装锁定的运行时依赖 `smol-toml`。若从克隆目录直接加载插件，请先在该目录执行 `npm ci --ignore-scripts`。插件优先使用引擎设置的 `CODEX_HOME` 和 `DSH_HOME`，未设置时分别使用 `~/.codex` 和 `~/.dsh`。
-
-安装完成后，到 App 的「引擎」页**重启一次引擎**加载插件。之后在任意对话输入框上方即可看到模型状态条和「切模型」胶囊（插件已声明 `backends: ["*"]`，在 Codex 后端和默认 `dsh` 后端会话中均显示）。
-
 ## 🚀 使用指南
+
+插件优先使用引擎设置的 `CODEX_HOME` 和 `DSH_HOME`，未设置时分别使用 `~/.codex` 和 `~/.dsh`。
 
 ### 1. 配置你的 Key 档位文件
 建议在「添加」页填写档位，或粘贴配置后点「识别配置」。档位存放在 `~/.codex/providers/<档位id>.toml`。旧版含 `api_key` 的档位仍可读取，重新保存后改用本机加密引用。载入当前档位时密钥不回显，原 ID 和地址不变时可留空沿用。新建档位或更改地址时请填写相应密钥。
