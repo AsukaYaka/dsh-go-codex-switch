@@ -6,11 +6,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { setImmediate as tick } from 'node:timers/promises'
+import { buildCatalogDocument } from '../lib/model-catalog.js'
 
 const read = file => fs.readFileSync(file, 'utf8')
 const response = ids => Response.json({ data: ids.map(id => ({ id })) })
 
-async function fixture(t, fetch = async () => response(['one', 'two']), customHome = false) {
+async function fixture(t, fetch = async () => response(['one', 'two']), customHome = false, bridge) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'switch-test-'))
   const prev = { HOME: process.env.HOME, PATH: process.env.PATH }
   process.env.HOME = home
@@ -46,9 +47,13 @@ async function fixture(t, fetch = async () => response(['one', 'two']), customHo
     inject: (_, fn) => fn(ctx),
     dshGo: { panel: (_, def) => { panel = def }, strip() {}, on() {} },
   }
-  plugin.apply(ctx)
+  if (bridge) {
+    ctx.effect = fn => stops.push(fn())
+    plugin.register(ctx, async () => bridge)
+    await tick()
+  } else plugin.apply(ctx)
   function open(sessionId = 'first') {
-    const scope = { sessionId }
+    const scope = typeof sessionId === 'string' ? { sessionId } : sessionId
     let data
     const stop = panel.data(scope, value => { data = value })
     stops.push(stop)
@@ -446,8 +451,8 @@ test('round-trip: a profile using a full models URL stays selected after switchi
   assert.equal(p.data().id, 'team')
 })
 
-test('round-trip: a local env_key config is recognized as active without rewriting it', async t => {
-  const { open, config } = await fixture(t)
+test('round-trip: a local env_key config keeps its provider when enabling the catalog and on repeated picks', async t => {
+  const { open, config, parse } = await fixture(t)
   const envName = 'DSH_SWITCH_FIXTURE_KEY'
   const original = process.env[envName]
   process.env[envName] = 'local-test-value'
@@ -469,7 +474,13 @@ test('round-trip: a local env_key config is recognized as active without rewriti
   assert.equal(p.data().profileLabel, '工作')
   assert.equal(p.data().items.find(i => i.trailing === '当前')?.title, 'one')
   await p.run('pick', { profile: 'team', model: 'one' })
-  assert.equal(read(config), source)
+  const enabled = read(config)
+  const doc = parse(enabled)
+  assert.equal(doc.model_provider, 'demo')
+  assert.deepEqual(doc.model_providers, parse(source).model_providers)
+  assert.ok(fs.existsSync(doc.model_catalog_json))
+  await p.run('pick', { profile: 'team', model: 'one' })
+  assert.equal(read(config), enabled)
   p.run('parseToml', { pasteText: source })
   assert.equal(p.data().apiKey, '')
 })
@@ -558,6 +569,8 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
     const prefs = path.join(path.dirname(channels), 'prefs.json')
     fs.writeFileSync(config, before)
     fs.writeFileSync(prefs, '{"model":"old","keep":true}')
+    const catalog = path.join(path.dirname(config), 'codex-switch-catalog.json')
+    const oldCatalog = fs.existsSync(catalog) ? read(catalog) : null
     const { readdirSync, readFileSync, writeFileSync, renameSync } = fs
     t.mock.method(fs, 'readdirSync', (dir, ...rest) =>
       dir === '/proc' ? ['987654'] : readdirSync(dir, ...rest))
@@ -590,6 +603,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
     assert.match(await pick(), stage.endsWith('rename') ? /EIO/ : /ENOSPC/)
     assert.equal(read(config), before)
     assert.equal(read(prefs), '{"model":"old","keep":true}')
+    assert.equal(fs.existsSync(catalog) ? read(catalog) : null, oldCatalog)
     assert.equal(process.kill.mock.callCount(), 0)
     const completed = stage === 'config rename' ? 1 : 0
     checkFiles(completed)
@@ -598,7 +612,7 @@ for (const stage of ['config write', 'backup write', 'backup rename', 'config re
     assert.match(await pick(), /已切到/)
     assert.equal(parse(read(config)).model, 'two')
     assert.deepEqual(JSON.parse(read(prefs)), { model: 'two', keep: true })
-    assert.deepEqual(process.kill.mock.calls.map(c => c.arguments), [[987654, 'SIGTERM']])
+    assert.equal(process.kill.mock.callCount(), 0)
     checkFiles(completed + 1)
   })
 }
@@ -842,7 +856,7 @@ test('key references work after reload and cannot be reused for a changed endpoi
   assert.throws(() => execFileSync(auth.command, [...auth.args.slice(0, 2), 'https://other.test']))
 })
 
-test('reconnect only targets a unique child of this host, including a node wrapper', async t => {
+test('saving context never terminates app-server children or their native wrappers', async t => {
   const { open } = await fixture(t)
   const p = open()
   const { readdirSync, readFileSync } = fs
@@ -865,7 +879,7 @@ test('reconnect only targets a unique child of this host, including a node wrapp
   p.run('saveContext')
   simulated[106] = [process.pid, cmd]
   p.run('saveContext')
-  assert.deepEqual(process.kill.mock.calls.map(c => c.arguments), [[102, 'SIGTERM'], [105, 'SIGTERM']])
+  assert.equal(process.kill.mock.callCount(), 0)
 })
 
 test('old cache upgrades on a note-only edit and separates custom header changes', async t => {
@@ -985,7 +999,9 @@ test('header changes invalidate selection and apply on the same model', async t 
   assert.equal(p.data().profileCount, '本机档位 · 1')
   assert.ok(!p.data().items.some(row => row.trailing === '当前'))
   await p.run('pick', { profile: p.data().id, model: 'one' })
-  assert.equal(parse(read(config)).model_providers.dsh_switch.http_headers['X-Project'], 'B')
+  const doc = parse(read(config))
+  assert.equal(doc.model_providers.dsh_switch.http_headers['X-Project'], 'A')
+  assert.equal(doc.model_providers[doc.model_provider].http_headers['X-Project'], 'B')
   assert.ok(p.data().items.some(row => row.trailing === '当前'))
 })
 
@@ -1043,7 +1059,8 @@ test('legacy model switches reuse credentials while leaving legacy files alone',
   await p.refresh()
   const pick = async (profile, model) => {
     await p.run('pick', { profile, model })
-    return parse(read(config)).model_providers.dsh_switch.auth.args
+    const doc = parse(read(config))
+    return doc.model_providers[doc.model_provider].auth.args
   }
   const [helper, ref] = await pick('a', 'one')
   assert.equal(((await pick('a', 'two')))[1], ref)
@@ -1254,106 +1271,285 @@ test('cancelled or out-of-order checks do not overwrite the last result', async 
   assert.match(p.data().pluginUpdateStatus, /99[.]10[.]0/)
 })
 
-test('switching inside an open conversation updates its thread binding and in-memory model', async t => {
+async function liveFixture(t) {
   const { DatabaseSync } = await import('node:sqlite')
-  const { open, dir, config } = await fixture(t)
-  fs.mkdirSync(path.dirname(config), { recursive: true })
-  fs.writeFileSync(config, 'model_provider = "OpenAI"\nmodel = "old-model"\n[model_providers.OpenAI]\nname = "OpenAI"\nbase_url = "https://old.example.com/v1"\nwire_api = "responses"\nrequires_openai_auth = false\n')
-  const tid = '01a2c9fe-44b8-7893-b423-348762df5152'
-  const dbFile = path.join(path.dirname(config), 'state_5.sqlite')
-  const db = new DatabaseSync(dbFile)
-  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, model_provider TEXT, updated_at_ms INTEGER, updated_at INTEGER)')
-  db.prepare('INSERT INTO threads (id, model, model_provider) VALUES (?, ?, ?)').run(tid, 'old-model', 'OpenAI')
-  db.close()
-
-  // Mock Cordis context with a temporary owner child-context boundary
-  const calls = []
-  const rootCtx = {
-    get: (name) => name === 'dshGoAgents' ? rootCtx.service : undefined,
-    extend: (extra) => ({ ...rootCtx, extra, get: (n) => n === 'dshGoAgents' ? rootCtx.serviceFor(extra) : undefined }),
-    serviceFor(extra) {
-      return {
-        call: async (req) => {
-          calls.push({ req, peerKind: extra?.invocation?.peer?.principal?.kind })
-          const prefsFile = path.join(path.dirname(config), '..', '.dsh/dsh-go/agents/backends/codex/prefs.json')
-          fs.mkdirSync(path.dirname(prefsFile), { recursive: true })
-          fs.writeFileSync(prefsFile, JSON.stringify({ model: req.model }))
-          return { ok: true, result: { kind: 'switched' } }
+  const sessions = []
+  const inputs = []
+  const events = []
+  const id = randomUUID()
+  const other = randomUUID()
+  const scope = { backend: 'codex', sessionId: 'codex/' + id }
+  const state = {}
+  const backend = {
+    id: 'codex',
+    async open(target, host, options) {
+      const sessionId = target.sessionId || id
+      if (target.kind === 'resume') {
+        assert.equal(target.cwd, '/example')
+        await state.onResume?.()
+      }
+      const { model_provider, model } = row(sessionId)
+      const prefs = options?.prefs.read()
+      const provider = state.wrongProvider ? 'unexpected' : model_provider
+      state.wrongProvider = false
+      let listener
+      const session = {
+        ref: { sessionId }, cwd: '/example', status: 'idle', provider,
+        capabilities: {
+          models: { current: () => ({ model: prefs?.model || model }) },
+          modes: {
+            current: () => prefs?.plan ? 'plan' : prefs?.mode || 'auto',
+            cycle: () => [{ id: prefs?.mode || 'auto' }, { id: 'plan' }],
+          },
+          effort: { current: () => 'high' },
+        },
+        subscribe(fn) {
+          listener = fn
+          queueMicrotask(() => session.emit({ type: 'session.ready', sessionId, model: prefs?.model || model, provider }))
+          return () => { listener = undefined }
+        },
+        emit(...batch) { listener?.(batch) },
+        async submit(input) { inputs.push([sessionId, provider, input.text]); return { accepted: true } },
+        async history() { return [{ type: 'user.message', id: 'history' }] },
+        cancel() { assert.fail('unexpected cancellation') },
+        async dispose() {
+          session.status = 'disposed'
+          session.emit({ type: 'session.status', status: 'disposed' })
         },
       }
+      sessions.push(session)
+      return session
     },
   }
-  let panel
-  const plugin = await import('../lib/index.js?thread-switch')
-  const pluginCtx = {
-    get: (n) => rootCtx.get(n),
-    extend: (x) => rootCtx.extend(x),
-    dshGo: { panel: (_, def) => { panel = def }, strip() {}, on() {} },
+  const bridge = { codexBackend: backend, fileCodexPrefs: () => ({ read: () => ({}) }) }
+  const { config, channels, parse, open } = await fixture(t, undefined, false, bridge)
+  const prefs = path.join(path.dirname(channels), 'prefs.json')
+  fs.mkdirSync(path.dirname(config), { recursive: true })
+  fs.writeFileSync(config, 'model_provider="original"\nmodel="one"\n')
+  fs.writeFileSync(prefs, '{"model":"one","keep":true}')
+  const db = new DatabaseSync(path.join(path.dirname(config), 'state_5.sqlite'))
+  t.after(() => db.close())
+  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, model_provider TEXT, updated_at INTEGER)')
+  for (const tid of [id, other]) db.prepare('INSERT INTO threads VALUES (?,?,?,?)').run(tid, 'one', 'original', 42)
+  const row = tid => db.prepare('SELECT * FROM threads WHERE id=?').get(tid)
+  const host = { dataDir: path.dirname(channels) }
+  const session = await backend.open({ kind: 'create' }, host)
+  session.subscribe(batch => events.push(...batch))
+  await session.history()
+  const panel = open(scope)
+  const act = async (action, args) => {
+    const result = panel.run(action, args)
+    assert.ok(result.pending)
+    return (await result.result())[0].toast
   }
-  rootCtx.service = {
-    call: async (req) => {
-      calls.push({ req, peerKind: rootCtx.lastPeer })
-      const prefsFile = path.join(path.dirname(config), '..', '.dsh/dsh-go/agents/backends/codex/prefs.json')
-      fs.mkdirSync(path.dirname(prefsFile), { recursive: true })
-      fs.writeFileSync(prefsFile, JSON.stringify({ model: req.model }))
-      return { ok: true, result: { kind: 'switched' } }
-    },
-  }
-  rootCtx.serviceFor = (extra) => ({ call: (req) => { rootCtx.lastPeer = extra?.invocation?.peer?.principal?.kind; return rootCtx.service.call(req) } })
-  plugin.apply({ ...pluginCtx, inject: (_, fn) => fn(pluginCtx) })
-  const scope = { sessionId: 'codex/' + tid, backend: 'codex' }
-  const stop = panel.data(scope, () => {})
-  t.after(() => { stop(); try { fs.rmSync(dbFile, { force: true }) } catch {} })
+  return { id, other, row, db, session, sessions, inputs, events, state, config, prefs, panel, open, act,
+    pick: (profile, model = 'one') => act('pick', { profile, model }),
+    provider: () => parse(read(config)).model_provider,
+    openOther: () => backend.open({ kind: 'resume', sessionId: other, cwd: '/example' }, host) }
+}
 
-  // Seed a profile and switch inside this open thread
-  const formScope = scope
-  for (const [k, v] of [['id', 'newchan'], ['baseUrl', 'https://new.example.com/v1'], ['apiKey', 'sk-newkey'], ['defaultModel', 'new-model']]) {
-    panel.actions['field_' + k](formScope, { action: 'field_' + k, value: v })
-  }
-  await panel.actions.saveForm(formScope, { action: 'saveForm' })
-
-  // 1. Thread binding in SQLite now points to the new model & new provider table
-  const db2 = new DatabaseSync(dbFile)
-  const row = db2.prepare('SELECT model, model_provider FROM threads WHERE id = ?').get(tid)
-  db2.close()
-  const cfgText = read(config)
-  assert.equal(row.model, 'new-model')
-  assert.equal(row.model_provider, plugin.parseTomlSubset(cfgText).model_provider)
-
-  // 2. Host in-memory model update was invoked via a scoped owner peer
-  assert.ok(calls.length >= 1)
-  assert.equal(calls[0].peerKind, 'owner')
-  assert.equal(calls[0].req.op, 'model')
-  assert.equal(calls[0].req.model, 'new-model')
-  assert.equal(calls[0].req.key, 'codex/' + tid)
+test('save and pick hand off just one live thread, including same-model key changes and switching back', async t => {
+  const f = await liveFixture(t)
+  const other = await f.openOther()
+  other.subscribe(() => {})
+  f.panel.fill('work')
+  assert.match(await f.act('saveForm'), /当前对话已切到/)
+  const work = f.provider()
+  await f.session.submit({ text: 'first' })
+  f.panel.fill('home')
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  assert.match(await f.pick('home'), /当前对话已切到/)
+  const home = f.provider()
+  assert.notEqual(home, work)
+  await f.session.submit({ text: 'second' })
+  assert.match(await f.pick('work', 'two'), /当前对话已切到/)
+  assert.equal(f.provider(), work)
+  await f.session.submit({ text: 'third' })
+  await other.submit({ text: 'other' })
+  assert.deepEqual(f.inputs, [[f.id, work, 'first'], [f.id, home, 'second'], [f.id, work, 'third'], [f.other, 'original', 'other']])
+  assert.equal(f.session.capabilities.models.current().model, 'two')
+  assert.equal(f.row(f.id).updated_at, 42)
+  assert.equal(f.row(f.other).model_provider, 'original')
+  assert.equal(f.events.some(e => e.status === 'disposed' || e.id === 'history'), false)
+  assert.equal(process.kill.mock.callCount(), 0)
 })
 
-test('switching outside a live conversation degrades safely without modifying unrelated threads', async t => {
-  const { DatabaseSync } = await import('node:sqlite')
-  const { open, dir, config } = await fixture(t)
-  fs.mkdirSync(path.dirname(config), { recursive: true })
-  fs.writeFileSync(config, 'model_provider = "OpenAI"\nmodel = "old-model"\n')
-  const tid = '11111111-2222-3333-4444-555555555555'
-  const dbFile = path.join(path.dirname(config), 'state_5.sqlite')
-  const db = new DatabaseSync(dbFile)
-  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, model_provider TEXT)')
-  db.prepare('INSERT INTO threads (id, model, model_provider) VALUES (?, ?, ?)').run(tid, 'other-model', 'OpenAI')
-  db.close()
-  t.after(() => { try { fs.rmSync(dbFile, { force: true }) } catch {} })
+test('busy thread finishes queued inputs before applying the last selection even after panel closes', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('work')
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  const first = f.sessions[0]
+  first.status = 'running'
+  first.emit({ type: 'turn.start' })
+  await f.session.submit({ text: 'more', clientMessageId: 'next' })
+  assert.match(await f.pick('work'), /完成后自动切换/)
+  assert.match(await f.pick('work', 'two'), /完成后自动切换/)
+  f.panel.stop()
+  first.status = 'idle'
+  first.emit({ type: 'turn.end' })
+  await tick()
+  assert.equal(f.provider(), 'original')
+  first.emit({ type: 'pending.changed', claimed: ['next'], items: [] }, { type: 'turn.start' })
+  first.emit({ type: 'turn.end' })
+  await tick()
+  assert.equal(f.sessions.length, 2)
+  assert.equal(f.row(f.id).model, 'two')
+  assert.equal(f.inputs.length, 1)
+})
 
-  let panel
-  const plugin = await import('../lib/index.js?degrade-switch')
-  plugin.apply({ inject: (_, fn) => fn({ dshGo: { panel: (_, def) => { panel = def }, strip() {}, on() {} } }) })
-  const scope = { sessionId: 'some-other-session', backend: 'dsh' }
-  const stop = panel.data(scope, () => {})
-  t.after(stop)
-  for (const [k, v] of [['id', 'p1'], ['baseUrl', 'https://p1.example.com/v1'], ['apiKey', 'sk-1'], ['defaultModel', 'm-p1']]) {
-    panel.actions['field_' + k](scope, { action: 'field_' + k, value: v })
+test('a send racing with resume waits for the new session and is delivered once', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('work')
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  const gate = Promise.withResolvers()
+  f.state.onResume = () => gate.promise
+  const change = f.pick('work')
+  await tick()
+  const send = f.session.submit({ text: 'once' })
+  assert.match(await f.pick('work'), /正在切换/)
+  assert.deepEqual(f.inputs, [])
+  gate.resolve()
+  await Promise.all([change, send])
+  assert.deepEqual(f.inputs, [[f.id, f.provider(), 'once']])
+})
+
+test('provider mismatch rolls back prefs, config and binding and keeps the original conversation usable', async t => {
+  const f = await liveFixture(t)
+  const config = read(f.config), prefs = read(f.prefs)
+  const catalog = path.join(path.dirname(f.config), 'codex-switch-catalog.json')
+  fs.writeFileSync(catalog, '{"models":[]}\n')
+  const beforeCatalog = read(catalog)
+  f.panel.fill('work')
+  f.state.wrongProvider = true
+  assert.match(await f.act('saveForm'), /已恢复原对话/)
+  assert.equal(read(f.config), config)
+  assert.equal(read(f.prefs), prefs)
+  assert.equal(read(catalog), beforeCatalog)
+  assert.equal(f.row(f.id).model_provider, 'original')
+  await f.session.submit({ text: 'retry' })
+  assert.deepEqual(f.inputs, [[f.id, 'original', 'retry']])
+  assert.match(await f.pick('work'), /当前对话已切到/)
+})
+
+test('accepted slash inputs keep the connection until their turn and claims finish', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('work')
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  await f.session.submit({ text: '/skill task', clientMessageId: 'skill-input' })
+  assert.match(await f.pick('work'), /完成后自动切换/)
+  assert.equal(f.provider(), 'original')
+  f.sessions[0].emit({ type: 'pending.changed', items: [], claimed: ['skill-input'] }, { type: 'turn.start' })
+  await tick()
+  assert.equal(f.provider(), 'original')
+  f.sessions[0].emit({ type: 'turn.end' })
+  await tick()
+  assert.notEqual(f.provider(), 'original')
+  assert.equal(f.inputs.length, 1)
+})
+
+test('plan mode keeps its own underlying permissions instead of global preferences', async t => {
+  const f = await liveFixture(t)
+  f.sessions[0].capabilities.modes = {
+    current: () => 'plan',
+    cycle: () => [{ id: 'read-only' }, { id: 'plan' }],
   }
-  await panel.actions.saveForm(scope, { action: 'saveForm' })
+  fs.writeFileSync(f.prefs, '{"model":"one","mode":"full-access","plan":false}')
+  f.panel.fill('work')
+  assert.match(await f.act('saveForm'), /当前对话已切到/)
+  assert.equal(f.session.capabilities.modes.current(), 'plan')
+  assert.equal(f.session.capabilities.modes.cycle()[0].id, 'read-only')
+  assert.equal(JSON.parse(read(f.prefs)).mode, 'full-access')
+})
 
-  const db2 = new DatabaseSync(dbFile)
-  const row = db2.prepare('SELECT model FROM threads WHERE id = ?').get(tid)
-  db2.close()
-  assert.equal(row.model, 'other-model')
+test('global picks and manual model refreshes never signal the shared backend', async t => {
+  let models = ['one', 'two']
+  const { open } = await fixture(t, async () => response(models))
+  const readdir = fs.readdirSync, readFile = fs.readFileSync
+  t.mock.method(fs, 'readdirSync', (dir, ...rest) => dir === '/proc' ? ['987654'] : readdir(dir, ...rest))
+  t.mock.method(fs, 'readFileSync', (file, ...rest) =>
+    file === '/proc/987654/status' ? 'PPid: ' + process.pid :
+    file === '/proc/987654/cmdline' ? '/bin/codex\0app-server\0' : readFile(file, ...rest))
+  const p = open({})
+  p.fill('work')
+  await p.run('saveForm')
+  assert.equal(process.kill.mock.callCount(), 0)
+  models = ['one', 'two', 'three']
+  await p.refresh()
+  assert.equal(process.kill.mock.callCount(), 0)
+})
+
+test('missing row, invalid preferences and failed config validation leave live session intact', async t => {
+  const f = await liveFixture(t)
+  f.panel.fill('a')
+  await f.panel.run('saveOnly')
+  await f.panel.refresh()
+  const config = read(f.config)
+  fs.writeFileSync(f.prefs, 'invalid')
+  assert.match(await f.pick('a'), /偏好/)
+  assert.equal(read(f.config), config)
+  fs.writeFileSync(f.prefs, '{}')
+  fs.writeFileSync(f.config, 'broken =')
+  assert.match(await f.pick('a'), /TOML/)
+  f.db.prepare('DELETE FROM threads WHERE id=?').run(f.id)
+  assert.match(await f.pick('a'), /未落盘/)
+  assert.equal(f.sessions[0].status, 'idle')
+  assert.equal(f.row(f.other).model_provider, 'original')
+})
+
+test('global, foreign and untracked scopes never guess a sole thread or terminate a process', async t => {
+  const f = await liveFixture(t)
+  f.db.prepare('DELETE FROM threads WHERE id=?').run(f.other)
+  for (const scope of [{}, { backend: 'dsh', sessionId: f.id }, { backend: 'claude', sessionId: 'codex/' + f.id },
+    { backend: 'codex', sessionId: 'other/' + f.id }, { backend: 'codex', sessionId: randomUUID() }]) {
+    const p = f.open(scope)
+    p.fill('p' + randomUUID().slice(0, 6))
+    const result = await p.run('saveForm')
+    assert.doesNotMatch(result[0].toast, /当前对话已切到/)
+    await p.refresh()
+  }
+  assert.equal(f.row(f.id).model_provider, 'original')
+  assert.equal(f.sessions.length, 1)
+  assert.equal(process.kill.mock.callCount(), 0)
+})
+
+test('switching writes model_catalog_json pointing to the active channel models', async t => {
+  const { open, dir, config, parse } = await fixture(t, async () => Response.json({ data: [{ id: 'chan-alpha' }, { id: 'chan-beta' }] }))
+  fs.mkdirSync(path.dirname(config), { recursive: true })
+  fs.writeFileSync(config, 'model_provider = "OpenAI"\nmodel = "old"\n')
+  const p = open()
+  p.fill('alpha', 'sk-alpha')
+  p.fields({ defaultModel: 'chan-alpha' })
+  await p.run('saveForm')
+  await p.refresh()
+  await p.run('pick', { profile: 'alpha', model: 'chan-beta' })
+
+  const doc = parse(read(config))
+  assert.ok(typeof doc.model_catalog_json === 'string' && doc.model_catalog_json.endsWith('codex-switch-catalog.json'))
+  const cat = JSON.parse(read(doc.model_catalog_json))
+  const slugs = cat.models.map(m => m.slug)
+  assert.deepEqual(slugs, ['chan-alpha', 'chan-beta'])
+})
+
+test('catalog metadata follows the exact model and rereads cache updates without leaking tools into aliases', async t => {
+  const { config } = await fixture(t)
+  const dir = path.dirname(config)
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'models_cache.json')
+  const templates = [
+    { slug: 'first', tool_mode: 'code_mode_only', context_window: 111 },
+    { slug: 'second', tool_mode: 'function_calling', context_window: 222 },
+  ]
+  fs.writeFileSync(file, JSON.stringify({ models: templates }))
+  const doc = buildCatalogDocument(dir, ['second', 'alias'])
+  assert.equal(doc.models[0].tool_mode, 'function_calling')
+  assert.equal(doc.models[0].context_window, 222)
+  assert.equal(doc.models[1].tool_mode, undefined)
+  assert.deepEqual(doc.models[1].input_modalities, ['text'])
+  templates[1].context_window = 333
+  fs.writeFileSync(file, JSON.stringify({ models: templates }))
+  assert.equal(buildCatalogDocument(dir, ['second']).models[0].context_window, 333)
 })

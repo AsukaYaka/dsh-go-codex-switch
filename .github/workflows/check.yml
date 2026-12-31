@@ -1,0 +1,41 @@
+name: Test and package plugin
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - run: npm test
+      - name: Verify standalone archive
+        run: |
+          npm pack --ignore-scripts
+          sha256sum *.tgz > SHA256SUMS
+          temp=$(mktemp -d)
+          tar -xzf *.tgz -C "$temp"
+          cd "$temp/package"
+          test -f cordis.patch.yml
+          test -f node_modules/smol-toml/package.json
+          node --input-type=module -e 'import { apply } from "./lib/index.js"; if (typeof apply !== "function") process.exit(1)'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dsh-go-codex-switch
+          path: |
+            *.tgz
+            SHA256SUMS
+          if-no-files-found: error
