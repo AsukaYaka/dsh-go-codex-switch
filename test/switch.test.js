@@ -1437,6 +1437,25 @@ test('strip recovers on the next poll when the host temporarily cannot read a li
   assert.match(lines[1].text, /original·one/)
 })
 
+test('panel refresh tolerates an unreadable live model and recovers without losing drafts', async t => {
+  const f = await liveFixture(t)
+  const other = f.open({ backend: 'codex', sessionId: 'codex/' + f.other })
+  f.panel.fields({ note: 'keep this draft' })
+  const current = t.mock.method(f.sessions[0].capabilities.models, 'current', () => { throw new Error('offline') })
+  assert.doesNotThrow(() => f.panel.run('refresh'))
+  assert.match(f.panel.data().profileLabel, /未确认/)
+  assert.equal(f.panel.data().note, 'keep this draft')
+  other.fill('work')
+  assert.match(await other.message('saveOnly'), /已保存/)
+  await other.refresh()
+  assert.match(f.panel.data().profileLabel, /未确认/)
+  current.mock.restore()
+  f.panel.run('refresh')
+  assert.equal(f.panel.data().profileLabel, 'original')
+  assert.equal(f.panel.data().note, 'keep this draft')
+  assert.equal(f.sessions[0].status, 'idle')
+})
+
 test('save and pick hand off just one live thread, including same-model key changes and switching back', async t => {
   const f = await liveFixture(t)
   const other = await f.openOther()
