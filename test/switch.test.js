@@ -427,7 +427,9 @@ test('model groups distinguish duplicate labels without exposing key hints or de
   assert.deepEqual(data().items.filter(row => row.icon === 'server').map(row => row.title), ['Team · Work · first', 'Team · Work · second'])
   assert.ok(!JSON.stringify(data().items).includes('long-s'))
   assert.ok(!JSON.stringify(data().items).includes('Delete'))
-  assert.equal(data().deleteList[0].action.id, 'requestDelete')
+  assert.equal(data().deleteList[0].action.id, 'manageProfile')
+  run('manageProfile', { profile: 'first' })
+  assert.equal(data().deleteList[2].action.id, 'requestDelete')
   run('requestDelete', { profile: 'first' })
   assert.equal(data().deleteList[0].action, 'cancelDelete')
   assert.equal(data().deleteList[1].action.id, 'doDelete')
@@ -1462,7 +1464,7 @@ async function liveFixture(t, fetch) {
     assert.deepEqual(await result.result(), [])
     return action === 'pick' ? panel.data().modelStatus : panel.data().statusText
   }
-  return { id, other, row, db, session, sessions, inputs, events, state, config, prefs, panel, open, act, strip, scope,
+  return { id, other, row, db, session, sessions, inputs, events, state, config, prefs, panel, open, act, strip, scope, parse,
     pick: (profile, model = 'one') => act('pick', { profile, model }),
     provider: () => parse(read(config)).model_provider,
     openOther: () => backend.open({ kind: 'resume', sessionId: other, cwd: '/example' }, host) }
@@ -1693,14 +1695,15 @@ test('catalog metadata follows the exact model and rereads cache updates without
   const file = path.join(dir, 'models_cache.json')
   const templates = [
     { slug: 'first', tool_mode: 'code_mode_only', context_window: 111 },
-    { slug: 'second', tool_mode: 'function_calling', context_window: 222 },
+    { slug: 'second', tool_mode: 'function_calling', context_window: 222, input_modalities: ['text'] },
   ]
   fs.writeFileSync(file, JSON.stringify({ models: templates }))
   const doc = buildCatalogDocument(dir, ['second', 'alias'])
   assert.equal(doc.models[0].tool_mode, 'function_calling')
   assert.equal(doc.models[0].context_window, 222)
   assert.equal(doc.models[1].tool_mode, undefined)
-  assert.deepEqual(doc.models[1].input_modalities, ['text'])
+  assert.deepEqual(doc.models[0].input_modalities, ['text'])
+  assert.deepEqual(doc.models[1].input_modalities, ['text', 'image'])
   templates[1].context_window = 333
   fs.writeFileSync(file, JSON.stringify({ models: templates }))
   assert.equal(buildCatalogDocument(dir, ['second']).models[0].context_window, 333)
@@ -2019,4 +2022,112 @@ test('a second incident starts a new chain after a successful continuation', asy
   await tick()
   assert.equal(f.panel.data().profileLabel, 'a')
   assert.equal(f.inputs.length, 3)
+})
+
+test('WebSocket import and current profile round-trip keep provider settings isolated', async t => {
+  const { open, config, dir, parse } = await fixture(t)
+  const p = open()
+  const source = [
+    'model="one"', 'model_provider="pirten"', '[model_providers.pirten]',
+    'base_url="https://api.example.test/v1"', 'experimental_bearer_token="sample"',
+    'wire_api="responses"', 'supports_websockets=true',
+    '[model_providers.other]', 'supports_websockets=false',
+  ].join('\n')
+  p.run('parseToml', { pasteText: source })
+  const id = p.data().id
+  assert.equal(p.data().transportActions.find(a => a.icon === 'check').label, 'WebSocket 提速')
+  await p.run('saveForm')
+  await p.refresh()
+  const current = () => parse(read(config))
+  const provider = () => current().model_providers[current().model_provider]
+  assert.equal(provider().wire_api, 'responses')
+  assert.equal(provider().supports_websockets, true)
+  assert.equal(current().features, undefined)
+  assert.equal(parse(read(path.join(dir, id + '.toml'))).supports_websockets, true)
+  p.run('loadActive')
+  assert.equal(p.data().supportsWebsockets, true)
+  assert.equal(p.data().apiKey, '')
+  p.fields({ baseUrl: 'https://different.test/v1' })
+  p.run('refresh')
+  assert.equal(p.data().supportsWebsockets, false)
+  p.run('loadActive')
+  const http = p.data().transportActions.find(a => a.label === 'HTTP').action
+  p.run(http.id, http.args)
+  await p.run('saveForm')
+  assert.equal(provider().supports_websockets, false)
+  p.run('parseToml', { pasteText: source.replace('supports_websockets=true', 'supports_websockets=false') })
+  assert.equal(p.data().supportsWebsockets, false)
+  await p.refresh()
+})
+
+test('managing transport preserves hand-edited profiles and reuses separate providers even for the same model', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'a.toml')
+  const original = '# keep\nbase_url="https://api.example.test/v1"\napi_key="sample"\ndefault_model="one"\n[custom]\nvalue=4\n'
+  fs.writeFileSync(file, original)
+  const p = open()
+  const pick = () => p.run('pick', { profile: 'a', model: 'two' })
+  const manage = () => p.run('manageProfile', { profile: 'a' })
+  const toggle = () => {
+    const { id, args } = p.data().deleteList.find(r => r.action?.id === 'setProfileTransport').action
+    p.run(id, args)
+  }
+  const doc = () => parse(read(config))
+  await p.refresh()
+  await pick()
+  const first = doc().model_provider
+  // v1.2 keys the model list by the exact contents of the profile file.
+  fs.writeFileSync(path.join(dir, '.models-cache.json'), JSON.stringify({ a: {
+    source: createHash('sha256').update(original).digest('hex'), models: ['two'], checkedAt: Date.now(),
+  } }))
+  for (const enabled of [true, false, true]) {
+    manage()
+    const before = read(config)
+    toggle()
+    assert.equal(read(config), before)
+    assert.ok(read(file).includes(original))
+    assert.equal(parse(read(file)).supports_websockets, enabled)
+    await pick()
+    assert.equal(doc().model_provider === first, !enabled)
+    assert.equal(doc().model_providers[doc().model_provider].supports_websockets, enabled)
+    assert.equal(Object.keys(doc().model_providers).length, 2)
+  }
+  manage()
+  fs.appendFileSync(file, 'changed=true\n')
+  toggle()
+  assert.match(p.data().profileStatus, /失败/)
+  assert.equal(parse(read(file)).supports_websockets, true)
+})
+
+test('automatic handoff applies the destination transport while keeping the original HTTP default', async t => {
+  const f = await failoverFixture(t)
+  f.panel.run('manageProfile', { profile: 'b' })
+  f.panel.run('setProfileTransport', { profile: 'b', enabled: true })
+  const first = f.provider()
+  f.start()
+  f.end({ kind: 'error', category: 'response-stream-disconnected' })
+  await tick()
+  const doc = f.parse(read(f.config))
+  assert.equal(doc.model_provider, first)
+  assert.equal(doc.model_providers[first].supports_websockets, false)
+  assert.equal(doc.model_providers[f.current().provider].supports_websockets, true)
+  assert.equal(f.row(f.id).model, 'two')
+  assert.equal(f.inputs.length, 1)
+})
+
+test('an older profile respects a manually enabled WebSocket transport on the same connection', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'legacy.toml'), 'base_url="https://api.example.test/v1"\napi_key="test"\ndefault_model="one"\n')
+  const p = open()
+  await p.refresh()
+  await p.run('pick', { profile: 'legacy', model: 'one' })
+  fs.writeFileSync(config, read(config).replace('supports_websockets = false', 'supports_websockets = true'))
+  await p.run('pick', { profile: 'legacy', model: 'two' })
+  const doc = parse(read(config))
+  assert.equal(doc.model_provider, 'dsh_switch')
+  assert.equal(doc.model_providers.dsh_switch.supports_websockets, true)
+  p.run('loadActive')
+  assert.equal(p.data().supportsWebsockets, true)
 })
