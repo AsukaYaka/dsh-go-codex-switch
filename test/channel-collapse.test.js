@@ -113,7 +113,7 @@ test('different full channel names stay independent when their displayed prefixe
   assert.equal(channels.get(second).collapsed, false)
 })
 
-test('a collapsed channel still exposes its current model, errors and total model count', () => {
+test('a collapsed channel still identifies the active channel, errors and total model count', () => {
   const groups = [
     profile('main', 'Team', ['one', 'two'], { active: true, current: 'two' }),
     profile('fallback', 'Team', ['three'], { error: 'HTTP 503', cached: true }),
@@ -124,7 +124,7 @@ test('a collapsed channel still exposes its current model, errors and total mode
   assert.equal(picks(result).length, 0)
   assert.equal(headers(result).length, 1)
   const text = JSON.stringify(headers(result)[0])
-  assert.match(text, /two/)
+  assert.match(text, /当前/)
   assert.match(text, /HTTP 503/)
   assert.match(text, /3/)
   assert.match(result.resultLabel, /3/)
@@ -299,4 +299,41 @@ test('an oversized channel can be paged without losing a profile or shortening a
     channels.get(name).searchPage = next.action.args.index
   }
   assert.deepEqual(seen, groups.map(group => ({ profile: group.id, model })))
+})
+
+test('opening a long menu shows channels only, then puts the active model first without changing the cache', () => {
+  const models = Array.from({ length: 28 }, (_, i) => 'm-' + i)
+  const groups = [profile('a', 'A', ['m-0']), profile('b', 'B', models, { active: true, current: 'm-20' })]
+  const channels = new Map()
+  const overview = modelResults(groups, '', channels, false)
+  assert.deepEqual(overview.items.map(row => row.title), ['B', 'A'])
+  assert.match(overview.items[0].trailing, /当前.*28/)
+  channels.get('B').collapsed = false
+  const expanded = modelResults(groups, '', channels, false)
+  assert.equal(picks(expanded)[0].title, 'm-20')
+  assert.equal(picks(expanded)[0].trailing, '当前')
+  assert.equal(models[0], 'm-0')
+  channels.get('B').page = 1
+  const second = modelResults(groups, '', channels, false)
+  assert.ok(!picks(second).some(row => row.title === 'm-20'))
+})
+
+test('same-model options paginate in recovery order without losing the original expanded channel page', () => {
+  const models = Array.from({ length: 25 }, (_, i) => 'm-' + i)
+  const groups = [profile('main', 'Main', models, { active: true, current: 'm-17' }),
+    ...Array.from({ length: 10 }, (_, i) => profile('alt' + i, 'Channel' + i, models, { alternative: 10 - i }))]
+  const channels = new Map(), pages = {}
+  modelResults(groups, '', channels, false, pages)
+  Object.assign(channels.get('Main'), { collapsed: false, page: 1 })
+  const before = modelResults(groups, '', channels, false, pages)
+  pages.alternatives = true
+  const first = modelResults(groups, '', channels, false, pages)
+  pages.alternativePage = first.items.find(r => r.action.id === 'changeAlternativePage').action.args.index
+  const second = modelResults(groups, '', channels, false, pages)
+  const rows = [...picks(first), ...picks(second)]
+  assert.deepEqual(rows.map(row => row.action.args.profile), groups.slice(1).reverse().map(p => p.id))
+  assert.ok(rows.every(row => row.action.args.model === 'm-17'))
+  assert.ok(!JSON.stringify(first).includes('private-key-hint'))
+  pages.alternatives = false
+  assert.deepEqual(modelResults(groups, '', channels, false, pages), before)
 })
