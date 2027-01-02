@@ -1400,13 +1400,13 @@ async function liveFixture(t, fetch) {
         await state.onResume?.()
       }
       const { model_provider, model } = row(sessionId)
-      const prefs = options?.prefs.read()
+      const prefs = options?.prefs?.read()
       let currentModel = prefs?.model || model
       const provider = state.wrongProvider ? 'unexpected' : model_provider
       state.wrongProvider = false
       let listener
       const session = {
-        ref: { sessionId }, cwd: '/example', status: 'idle', provider,
+        ref: { sessionId }, cwd: '/example', status: state.openStatus ?? 'idle', provider,
         capabilities: {
           models: {
             current: () => ({ model: currentModel }),
@@ -1435,7 +1435,7 @@ async function liveFixture(t, fetch) {
           session.lastInput = input.clientMessageId
           return state.onSubmit?.(session, input, placement) ?? { accepted: true }
         },
-        async history() { return state.history ?? [{ type: 'user.message', id: 'history' }] },
+        async history() { return state.onHistory?.(session) ?? state.history ?? [{ type: 'user.message', id: 'history' }] },
         cancel() { state.cancels = (state.cancels || 0) + 1; return { outcome: 'confirmed' } },
         async dispose() {
           session.status = 'disposed'
@@ -1471,6 +1471,7 @@ async function liveFixture(t, fetch) {
   return { id, other, row, db, session, sessions, inputs, events, state, config, prefs, panel, open, act, strip, scope, parse,
     pick: (profile, model = 'one') => act('pick', { profile, model }),
     provider: () => parse(read(config)).model_provider,
+    openCurrent: () => backend.open({ kind: 'resume', sessionId: id, cwd: '/example' }, host),
     openOther: () => backend.open({ kind: 'resume', sessionId: other, cwd: '/example' }, host) }
 }
 
@@ -1868,6 +1869,242 @@ async function failoverFixture(t, ids = ['a', 'b', 'c']) {
   }
   return f
 }
+
+const insufficientBalance = {
+  kind: 'error',
+  category: 'http-connection-failed',
+  message: 'unexpected status 403 Forbidden: {"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"}, url: https://api.example.test request id: example-request',
+}
+
+function endWithoutEcho(f, inputId, turn = 1) {
+  const current = f.current()
+  current.status = 'running'
+  current.emit({ type: 'turn.start', turn, origin: 'system' })
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  current.emit({ type: 'pending.changed', items: [], dropped: [inputId] })
+}
+
+async function reopenRunning(f) {
+  await f.session.dispose()
+  f.state.openStatus = 'running'
+  f.session = await f.openCurrent()
+  f.state.openStatus = undefined
+  f.session.subscribe(batch => f.events.push(...batch))
+}
+
+async function settleIsolatedRecovery() {
+  // Opted-in sessions release their isolated app-server before resuming it.
+  await new Promise(resolve => setTimeout(resolve, 150))
+  await tick()
+}
+
+test('an accepted input without a user echo recovers once from the reported balance 403', async t => {
+  const f = await failoverFixture(t)
+  const original = f.current().provider
+  const defaults = f.provider()
+  const prefs = read(f.prefs)
+  await f.session.submit({ text: 'original request', clientMessageId: 'no-echo-input' })
+  f.state.history = [{ type: 'user.message', id: 'no-echo-input', anchor: 'persisted-item' }]
+  const failed = f.current()
+  endWithoutEcho(f, 'no-echo-input')
+  failed.emit({ type: 'turn.end', turn: 1, reason: insufficientBalance })
+  await tick()
+  assert.notEqual(f.current().provider, original)
+  assert.equal(f.row(f.id).model, 'two')
+  assert.equal(f.inputs.length, 2)
+  assert.match(f.inputs[1][2], /自动续接/)
+  assert.equal(f.provider(), defaults)
+  assert.equal(read(f.prefs), prefs)
+  assert.equal(f.events.filter(e => e.text?.includes('任务已暂停')).length, 0)
+})
+
+test('a balance 403 without a persisted original input pauses instead of resending it', async t => {
+  const f = await failoverFixture(t)
+  await f.session.submit({ text: 'original request', clientMessageId: 'missing-input' })
+  f.state.history = [{ type: 'user.message', id: 'unrelated-earlier-input' }]
+  endWithoutEcho(f, 'missing-input')
+  await tick()
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.events.at(-1).text, /原任务.*已暂停/)
+  assert.match(f.panel.data().profileLabel, /已暂停/)
+  assert.equal(f.session.status, 'idle')
+})
+
+test('an observed native input anchor survives a lost client id in resumed history', async t => {
+  const f = await failoverFixture(t)
+  f.start()
+  f.current().emit({ type: 'user.message', turn: 1, id: 'client-input', anchor: 'native-input', source: 'user' })
+  f.state.history = [{ type: 'user.message', id: 'native-input', anchor: 'native-input', source: 'user' }]
+  f.end(insufficientBalance)
+  await tick()
+  assert.equal(f.panel.data().profileLabel, 'b')
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.inputs[0][2], /自动续接/)
+})
+
+test('a reopened running turn can recover on turn.end without another live turn.start', async t => {
+  const f = await failoverFixture(t)
+  f.state.history = [
+    { type: 'turn.start', turn: 7, origin: 'user', userMessageId: 'running-input' },
+    { type: 'user.message', turn: 7, id: 'running-input', anchor: 'running-anchor', source: 'user' },
+  ]
+  await reopenRunning(f)
+  assert.equal(f.session.status, 'running')
+  await f.session.history()
+  f.current().status = 'idle'
+  f.current().emit({ type: 'turn.end', turn: 7, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await settleIsolatedRecovery()
+  assert.equal(f.panel.data().profileLabel, 'b')
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.inputs[0][2], /自动续接/)
+})
+
+test('finished history cannot authorize recovery from a stale turn.end', async t => {
+  const f = await failoverFixture(t)
+  f.state.history = [
+    { type: 'turn.start', turn: 7, userMessageId: 'finished-input' },
+    { type: 'user.message', turn: 7, id: 'finished-input', source: 'user' },
+    { type: 'turn.end', turn: 7, reason: { kind: 'completed' } },
+  ]
+  await reopenRunning(f)
+  await f.session.history()
+  const current = f.current()
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 7, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await tick()
+  assert.equal(f.current(), current)
+  assert.equal(f.inputs.length, 0)
+})
+
+test('late history and stale turn endings cannot overwrite a newer live turn', async t => {
+  const f = await failoverFixture(t)
+  await reopenRunning(f)
+  const gate = Promise.withResolvers()
+  f.state.onHistory = () => gate.promise
+  const pendingHistory = f.session.history()
+  const current = f.current()
+  current.emit(
+    { type: 'turn.start', turn: 8, userMessageId: 'newer-input' },
+    { type: 'user.message', turn: 8, id: 'newer-input', anchor: 'newer-anchor', source: 'user' },
+  )
+  f.state.onHistory = undefined
+  f.state.history = [{ type: 'user.message', id: 'newer-input', anchor: 'newer-anchor', source: 'user' }]
+  gate.resolve([
+    { type: 'turn.start', turn: 7, userMessageId: 'stale-input' },
+    { type: 'user.message', turn: 7, id: 'stale-input', source: 'user' },
+  ])
+  await pendingHistory
+  current.emit({ type: 'turn.end', turn: 7, reason: insufficientBalance })
+  await tick()
+  assert.equal(f.current(), current)
+  assert.equal(f.inputs.length, 0)
+  assert.equal(f.session.status, 'running')
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 8, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await settleIsolatedRecovery()
+  assert.equal(f.panel.data().profileLabel, 'b')
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.inputs[0][2], /自动续接/)
+})
+
+test('a live user item during initial history identifies the running turn without a new start', async t => {
+  const f = await failoverFixture(t)
+  await reopenRunning(f)
+  const gate = Promise.withResolvers()
+  f.state.onHistory = () => gate.promise
+  const pendingHistory = f.session.history()
+  const current = f.current()
+  current.emit({ type: 'user.message', turn: 8, id: 'live-input', anchor: 'live-anchor', source: 'user' })
+  f.state.onHistory = undefined
+  f.state.history = [{ type: 'user.message', id: 'live-input', anchor: 'live-anchor', source: 'user' }]
+  gate.resolve([
+    { type: 'turn.start', turn: 7, userMessageId: 'stale-input' },
+    { type: 'user.message', turn: 7, id: 'stale-input', source: 'user' },
+  ])
+  await pendingHistory
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 8, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await settleIsolatedRecovery()
+  assert.equal(f.panel.data().profileLabel, 'b')
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.inputs[0][2], /自动续接/)
+})
+
+test('a terminal error arriving before initial history recovers once that running input is identified', async t => {
+  const f = await failoverFixture(t)
+  await reopenRunning(f)
+  const gate = Promise.withResolvers()
+  f.state.onHistory = () => gate.promise
+  const pendingHistory = f.session.history()
+  const current = f.current()
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 7, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await tick()
+  assert.equal(f.current(), current)
+  assert.equal(f.inputs.length, 0)
+  f.state.onHistory = undefined
+  f.state.history = [{ type: 'user.message', id: 'running-input', source: 'user' }]
+  gate.resolve([
+    { type: 'turn.start', turn: 7, userMessageId: 'running-input' },
+    { type: 'user.message', turn: 7, id: 'running-input', source: 'user' },
+  ])
+  await pendingHistory
+  await settleIsolatedRecovery()
+  assert.equal(f.panel.data().profileLabel, 'b')
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.inputs[0][2], /自动续接/)
+})
+
+test('canceling while initial history is pending prevents deferred terminal recovery', async t => {
+  const f = await failoverFixture(t)
+  await reopenRunning(f)
+  const gate = Promise.withResolvers()
+  f.state.onHistory = () => gate.promise
+  const pendingHistory = f.session.history()
+  const current = f.current()
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 7, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await f.session.cancel('user')
+  gate.resolve([
+    { type: 'turn.start', turn: 7, userMessageId: 'canceled-input' },
+    { type: 'user.message', turn: 7, id: 'canceled-input', source: 'user' },
+  ])
+  await pendingHistory
+  await settleIsolatedRecovery()
+  assert.equal(f.current(), current)
+  assert.equal(f.inputs.length, 0)
+  assert.equal(f.session.status, 'idle')
+})
+
+test('a goal turn blocked by channel usage can recover without a user input item', async t => {
+  const f = await failoverFixture(t)
+  const current = f.current()
+  current.emit({ type: 'goal.change', goal: { phase: 'active' } })
+  current.status = 'running'
+  current.emit({ type: 'turn.start', turn: 1, origin: 'system' })
+  current.emit({ type: 'goal.change', goal: { phase: 'blocked', blockedReason: { code: 'usageLimited' } } })
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 1, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await tick()
+  assert.equal(f.panel.data().profileLabel, 'b')
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.inputs[0][2], /自动续接/)
+})
+
+test('a goal token budget stops recovery even when the channel also reports a balance 403', async t => {
+  const f = await failoverFixture(t)
+  const current = f.current()
+  current.emit({ type: 'goal.change', goal: { phase: 'active' } })
+  current.status = 'running'
+  current.emit({ type: 'turn.start', turn: 1, origin: 'system' })
+  current.emit({ type: 'goal.change', goal: { phase: 'blocked', blockedReason: { code: 'budgetLimited' } } })
+  current.status = 'idle'
+  current.emit({ type: 'turn.end', turn: 1, reason: insufficientBalance }, { type: 'session.status', status: 'idle' })
+  await tick()
+  assert.equal(f.current(), current)
+  assert.equal(f.inputs.length, 0)
+})
 
 test('automatic recovery resumes the failed thread once, with the same model and unchanged defaults', async t => {
   const f = await failoverFixture(t, ['a', 'a2', 'b', 'c'])
