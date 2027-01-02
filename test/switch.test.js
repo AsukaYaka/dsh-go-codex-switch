@@ -88,7 +88,7 @@ test('native capsule opens the declared panel locally and the strip has a fallba
   assert.equal(line.panel, panel.id)
   assert.ok(line.text.zh && line.text.en)
   assert.equal(typeof strip, 'function')
-  for (const [tab, field] of ['modelStatus', 'profileStatus', 'statusText', 'contextStatus'].entries()) {
+  for (const [tab, field] of ['resultLabel', 'profileStatus', 'statusText', 'contextStatus'].entries()) {
     assert.ok(JSON.stringify(view().items[tab]).includes('data.' + field))
   }
 })
@@ -228,7 +228,7 @@ test('rotation and deletion discard late results, including when saving and swit
   pending[2](response(['late']))
   await tick()
   assert.ok(!cache().same)
-  assert.equal(data().deleteList.some(row => row.action), false)
+  assert.equal(data().profileList.some(row => row.action), false)
   assert.equal(data().profileCount, '本机档位 · 0')
 })
 
@@ -391,14 +391,17 @@ test('channel buttons, refresh and model picks respect each open conversation', 
   const header = title => p.data().items.find(item => item.title === title)
   const toolbar = label => p.data().channelActions.find(item => item.label === label)
   assert.ok(JSON.stringify(view().items[0]).includes('data.channelActions'))
+  assert.deepEqual(visible(p), [])
+  assert.equal(p.data().items[0].title, '工作')
+  click(header('工作'))
   assert.deepEqual(visible(p), ['a', 'a', 'b', 'b'])
   click(header('工作'))
   assert.deepEqual(visible(p), [])
-  assert.match(header('工作').subtitle, /one/)
+  assert.match(header('工作').trailing, /当前/)
   click(header('个人'))
   await p.refresh()
   assert.deepEqual(visible(p), ['c', 'c'])
-  assert.deepEqual(visible(other), ['a', 'a', 'b', 'b'])
+  assert.deepEqual(visible(other), [])
 
   click(toolbar('全部收起'))
   const [{ patch }] = p.run('field_query', '工作 two')
@@ -406,12 +409,13 @@ test('channel buttons, refresh and model picks respect each open conversation', 
   await click(pick)
   p.run('clearSearch')
   assert.equal(p.data().profileLabel, '工作 · b')
-  assert.match(header('工作').subtitle, /two/)
+  assert.equal(p.data().modelTitle, 'two')
+  assert.match(header('工作').trailing, /当前/)
   assert.deepEqual(visible(p), [])
   click(toolbar('全部展开'))
   assert.deepEqual(visible(p).sort(), ['a', 'a', 'b', 'b', 'c', 'c'])
   p.stop()
-  assert.deepEqual(visible(open()), ['a', 'a', 'b', 'b'])
+  assert.deepEqual(visible(open()), [])
 })
 
 test('model groups distinguish duplicate labels without exposing key hints or delete actions', async t => {
@@ -427,12 +431,14 @@ test('model groups distinguish duplicate labels without exposing key hints or de
   assert.deepEqual(data().items.filter(row => row.icon === 'server').map(row => row.title), ['Team · Work · first', 'Team · Work · second'])
   assert.ok(!JSON.stringify(data().items).includes('long-s'))
   assert.ok(!JSON.stringify(data().items).includes('Delete'))
-  assert.equal(data().deleteList[0].action.id, 'requestDelete')
+  assert.equal(data().profileList[0].action.id, 'manageProfile')
+  run('manageProfile', { profile: 'first' })
+  assert.equal(data().profileList[2].action.id, 'requestDelete')
   run('requestDelete', { profile: 'first' })
-  assert.equal(data().deleteList[0].action, 'cancelDelete')
-  assert.equal(data().deleteList[1].action.id, 'doDelete')
+  assert.equal(data().profileList[0].action, 'cancelDelete')
+  assert.equal(data().profileList[1].action.id, 'doDelete')
   run('cancelDelete')
-  assert.equal(data().deleteList.length, 2)
+  assert.equal(data().profileList.length, 2)
 })
 
 test('context card reflects saved values while preset highlights reflect the draft', async t => {
@@ -465,13 +471,13 @@ test('channel replaces the old imported label on all panel surfaces, including w
   assert.match(data().modelStatus, /渠道乙/)
   assert.equal(data().modelTitle, 'gpt-6.3-astra')
   assert.equal(data().profileLabel, '渠道乙')
-  assert.equal(data().items.find(x => x.icon === 'cloud').title, '渠道乙')
+  assert.equal(data().items.find(x => x.trailing?.startsWith('当前 ·')).title, '渠道乙')
   assert.equal(data().items.find(x => x.icon === 'warning').title, '渠道甲')
-  assert.deepEqual(data().deleteList.map(i => i.title).sort(), ['渠道乙', '渠道甲'].sort())
-  assert.ok(data().deleteList.every(i => !i.subtitle.includes(i.title)))
+  assert.deepEqual(data().profileList.map(i => i.title).sort(), ['渠道乙', '渠道甲'].sort())
+  assert.ok(data().profileList.every(i => !i.subtitle.includes(i.title)))
   assert.equal(run('field_query', '6.1-sol')[0].patch.items.filter(i => i.action?.id === 'pick').length, 1)
   run('requestDelete', { profile: 'second' })
-  assert.ok(data().deleteList.some(row => row.title === '保留「渠道乙」'))
+  assert.ok(data().profileList.some(row => row.title === '保留「渠道乙」'))
   assert.equal(read(path.join(dir, 'second.toml')), before)
 })
 
@@ -490,7 +496,7 @@ test('shared channels keep aliases or stable IDs even while filtering, then simp
   run('requestDelete', { profile: 'other' })
   run('doDelete', { profile: 'other' })
   assert.equal(data().profileLabel, 'Team')
-  assert.equal(data().deleteList[0].title, 'Team')
+  assert.equal(data().profileList[0].title, 'Team')
 })
 
 test('new imports do not generate a provider and model alias', async t => {
@@ -1462,7 +1468,7 @@ async function liveFixture(t, fetch) {
     assert.deepEqual(await result.result(), [])
     return action === 'pick' ? panel.data().modelStatus : panel.data().statusText
   }
-  return { id, other, row, db, session, sessions, inputs, events, state, config, prefs, panel, open, act, strip, scope,
+  return { id, other, row, db, session, sessions, inputs, events, state, config, prefs, panel, open, act, strip, scope, parse,
     pick: (profile, model = 'one') => act('pick', { profile, model }),
     provider: () => parse(read(config)).model_provider,
     openOther: () => backend.open({ kind: 'resume', sessionId: other, cwd: '/example' }, host) }
@@ -1693,14 +1699,15 @@ test('catalog metadata follows the exact model and rereads cache updates without
   const file = path.join(dir, 'models_cache.json')
   const templates = [
     { slug: 'first', tool_mode: 'code_mode_only', context_window: 111 },
-    { slug: 'second', tool_mode: 'function_calling', context_window: 222 },
+    { slug: 'second', tool_mode: 'function_calling', context_window: 222, input_modalities: ['text'] },
   ]
   fs.writeFileSync(file, JSON.stringify({ models: templates }))
   const doc = buildCatalogDocument(dir, ['second', 'alias'])
   assert.equal(doc.models[0].tool_mode, 'function_calling')
   assert.equal(doc.models[0].context_window, 222)
   assert.equal(doc.models[1].tool_mode, undefined)
-  assert.deepEqual(doc.models[1].input_modalities, ['text'])
+  assert.deepEqual(doc.models[0].input_modalities, ['text'])
+  assert.deepEqual(doc.models[1].input_modalities, ['text', 'image'])
   templates[1].context_window = 333
   fs.writeFileSync(file, JSON.stringify({ models: templates }))
   assert.equal(buildCatalogDocument(dir, ['second']).models[0].context_window, 333)
@@ -1842,8 +1849,8 @@ async function failoverFixture(t, ids = ['a', 'b', 'c']) {
   await f.panel.refresh()
   await f.pick('a', 'two')
   assert.match(f.panel.data().failoverStatus, /已关闭/)
-  const enable = f.panel.data().failoverActions[0].action
-  f.panel.run(enable.id, enable.args)
+  f.panel.run('setFailover', { value: true })
+  assert.equal(f.panel.data().failoverEnabled, true)
   assert.match(f.panel.data().failoverStatus, /已开启/)
   f.current = () => f.sessions.at(-1)
   let turn = 0
@@ -2019,4 +2026,133 @@ test('a second incident starts a new chain after a successful continuation', asy
   await tick()
   assert.equal(f.panel.data().profileLabel, 'a')
   assert.equal(f.inputs.length, 3)
+})
+
+test('WebSocket import and current profile round-trip keep provider settings isolated', async t => {
+  const { open, config, dir, parse } = await fixture(t)
+  const p = open()
+  const source = [
+    'model="one"', 'model_provider="pirten"', '[model_providers.pirten]',
+    'base_url="https://api.example.test/v1"', 'experimental_bearer_token="sample"',
+    'wire_api="responses"', 'supports_websockets=true',
+    '[model_providers.other]', 'supports_websockets=false',
+  ].join('\n')
+  p.run('parseToml', { pasteText: source })
+  const id = p.data().id
+  assert.equal(p.data().supportsWebsockets, true)
+  await p.run('saveForm')
+  await p.refresh()
+  const current = () => parse(read(config))
+  const provider = () => current().model_providers[current().model_provider]
+  assert.equal(provider().wire_api, 'responses')
+  assert.equal(provider().supports_websockets, true)
+  assert.equal(current().features, undefined)
+  assert.equal(parse(read(path.join(dir, id + '.toml'))).supports_websockets, true)
+  p.run('loadActive')
+  assert.equal(p.data().supportsWebsockets, true)
+  assert.equal(p.data().apiKey, '')
+  p.fields({ baseUrl: 'https://different.test/v1' })
+  p.run('refresh')
+  assert.equal(p.data().supportsWebsockets, false)
+  p.run('loadActive')
+  p.run('setDraftTransport', false)
+  await p.run('saveForm')
+  assert.equal(provider().supports_websockets, false)
+  p.run('parseToml', { pasteText: source.replace('supports_websockets=true', 'supports_websockets=false') })
+  assert.equal(p.data().supportsWebsockets, false)
+  await p.refresh()
+})
+
+test('managing transport preserves hand-edited profiles and reuses separate providers even for the same model', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'a.toml')
+  const original = '# keep\nbase_url="https://api.example.test/v1"\napi_key="sample"\ndefault_model="one"\n[custom]\nvalue=4\n'
+  fs.writeFileSync(file, original)
+  const p = open()
+  const pick = () => p.run('pick', { profile: 'a', model: 'two' })
+  const manage = () => p.run('manageProfile', { profile: 'a' })
+  const toggle = () => {
+    const { id, args } = p.data().profileList.find(r => r.action?.id === 'setProfileTransport').action
+    p.run(id, args)
+  }
+  const doc = () => parse(read(config))
+  await p.refresh()
+  await pick()
+  const first = doc().model_provider
+  // v1.2 keys the model list by the exact contents of the profile file.
+  fs.writeFileSync(path.join(dir, '.models-cache.json'), JSON.stringify({ a: {
+    source: createHash('sha256').update(original).digest('hex'), models: ['two'], checkedAt: Date.now(),
+  } }))
+  for (const enabled of [true, false, true]) {
+    manage()
+    const before = read(config)
+    toggle()
+    assert.equal(read(config), before)
+    assert.ok(read(file).includes(original))
+    assert.equal(parse(read(file)).supports_websockets, enabled)
+    await pick()
+    assert.equal(doc().model_provider === first, !enabled)
+    assert.equal(doc().model_providers[doc().model_provider].supports_websockets, enabled)
+    assert.equal(Object.keys(doc().model_providers).length, 2)
+  }
+  manage()
+  fs.appendFileSync(file, 'changed=true\n')
+  toggle()
+  assert.match(p.data().profileStatus, /失败/)
+  assert.equal(parse(read(file)).supports_websockets, true)
+})
+
+test('automatic handoff applies the destination transport while keeping the original HTTP default', async t => {
+  const f = await failoverFixture(t)
+  f.panel.run('manageProfile', { profile: 'b' })
+  f.panel.run('setProfileTransport', { profile: 'b', enabled: true })
+  const first = f.provider()
+  f.start()
+  f.end({ kind: 'error', category: 'response-stream-disconnected' })
+  await tick()
+  const doc = f.parse(read(f.config))
+  assert.equal(doc.model_provider, first)
+  assert.equal(doc.model_providers[first].supports_websockets, false)
+  assert.equal(doc.model_providers[f.current().provider].supports_websockets, true)
+  assert.equal(f.row(f.id).model, 'two')
+  assert.equal(f.inputs.length, 1)
+})
+
+test('an older profile respects a manually enabled WebSocket transport on the same connection', async t => {
+  const { open, dir, config, parse } = await fixture(t)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'legacy.toml'), 'base_url="https://api.example.test/v1"\napi_key="test"\ndefault_model="one"\n')
+  const p = open()
+  await p.refresh()
+  await p.run('pick', { profile: 'legacy', model: 'one' })
+  fs.writeFileSync(config, read(config).replace('supports_websockets = false', 'supports_websockets = true'))
+  await p.run('pick', { profile: 'legacy', model: 'two' })
+  const doc = parse(read(config))
+  assert.equal(doc.model_provider, 'dsh_switch')
+  assert.equal(doc.model_providers.dsh_switch.supports_websockets, true)
+  p.run('loadActive')
+  assert.equal(p.data().supportsWebsockets, true)
+})
+
+test('same-model shortcut shows exact routes, guards stale selections and targets the current conversation', async t => {
+  const f = await failoverFixture(t, ['a', 'a2', 'b', 'c'])
+  const p = f.panel
+  const toolbar = id => p.data().channelActions.find(button => button.action === id)
+  assert.match(toolbar('showAlternatives').label, /2/)
+  p.run('showAlternatives')
+  assert.deepEqual(p.data().items.map(row => row.action.args.profile), ['b', 'c'])
+  const choice = p.data().items[0].action.args
+  const original = f.provider()
+  await f.session.capabilities.models.set({ model: 'one' })
+  assert.match(await f.act('pick', choice), /已变化/)
+  assert.equal(f.provider(), original)
+  assert.equal(f.row(f.id).model_provider, original)
+  assert.ok(toolbar('hideAlternatives'))
+  const fresh = p.data().items[0].action.args
+  assert.equal(fresh.model, 'one')
+  assert.match(await f.act('pick', fresh), /已切到/)
+  assert.equal(f.row(f.id).model, 'one')
+  assert.equal(p.data().profileLabel, 'b')
+  assert.ok(toolbar('showAlternatives'))
 })
