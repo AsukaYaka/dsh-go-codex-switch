@@ -1424,9 +1424,13 @@ async function liveFixture(t, fetch) {
           return () => { listener = undefined }
         },
         emit(...batch) { listener?.(batch) },
-        async submit(input) { inputs.push([sessionId, provider, input.text]); return { accepted: true } },
-        async history() { return [{ type: 'user.message', id: 'history' }] },
-        cancel() { assert.fail('unexpected cancellation') },
+        async submit(input, placement) {
+          inputs.push([sessionId, provider, input.text])
+          session.lastInput = input.clientMessageId
+          return state.onSubmit?.(session, input, placement) ?? { accepted: true }
+        },
+        async history() { return state.history ?? [{ type: 'user.message', id: 'history' }] },
+        cancel() { state.cancels = (state.cancels || 0) + 1; return { outcome: 'confirmed' } },
         async dispose() {
           session.status = 'disposed'
           session.emit({ type: 'session.status', status: 'disposed' })
@@ -1825,4 +1829,194 @@ test('a native provider change clears the plugin profile model options', async t
   assert.deepEqual((await f.session.capabilities.models.list()).map(row => row.id), ['one', 'two'])
   f.sessions.at(-1).emit({ type: 'session.ready', sessionId: f.id, model: 'one', provider: 'native-provider' })
   assert.deepEqual((await f.session.capabilities.models.list()).map(row => row.id), ['host-cached'])
+})
+
+
+async function failoverFixture(t, ids = ['a', 'b', 'c']) {
+  const f = await liveFixture(t)
+  for (const id of ids) {
+    f.panel.fill(id)
+    f.panel.fields({ channel: id[0], baseUrl: 'https://' + id + '.example.test/v1' })
+    await f.panel.run('saveOnly')
+  }
+  await f.panel.refresh()
+  await f.pick('a', 'two')
+  assert.match(f.panel.data().failoverStatus, /已关闭/)
+  const enable = f.panel.data().failoverActions[0].action
+  f.panel.run(enable.id, enable.args)
+  assert.match(f.panel.data().failoverStatus, /已开启/)
+  f.current = () => f.sessions.at(-1)
+  let turn = 0
+  f.start = () => {
+    const current = f.current()
+    const id = current.lastInput ?? 'initial'
+    ;(f.state.history ??= []).push({ type: 'user.message', id })
+    current.status = 'running'
+    current.emit({ type: 'turn.start', turn: ++turn, userMessageId: id }, { type: 'user.message', id, turn, source: 'user' })
+  }
+  f.end = (reason = { kind: 'error', category: 'rate-limit-exceeded' }) => {
+    const current = f.current()
+    current.status = 'idle'
+    current.emit({ type: 'turn.end', turn, reason }, { type: 'session.status', status: 'idle' })
+  }
+  return f
+}
+
+test('automatic recovery resumes the failed thread once, with the same model and unchanged defaults', async t => {
+  const f = await failoverFixture(t, ['a', 'a2', 'b', 'c'])
+  const prefs = read(f.prefs)
+  const original = f.provider()
+  const before = f.row(f.other)
+  const config = () => read(f.config).split('[model_providers.')[0]
+  const defaults = config()
+  f.panel.stop()
+  await f.session.submit({ text: 'partially finished task', clientMessageId: 'input' })
+  f.start()
+  f.current().emit({ type: 'notice', level: 'warning', key: 'retry:foo' }, { type: 'tool.result', callId: 'done' })
+  const failed = f.current()
+  f.end()
+  failed.emit({ type: 'turn.end', turn: 1, reason: { kind: 'error', category: 'rate-limit-exceeded' } })
+  await tick()
+  assert.notEqual(f.current().provider, original)
+  assert.equal(f.row(f.id).model, 'two')
+  assert.equal(f.row(f.id).model_provider, f.current().provider)
+  assert.equal(f.inputs.length, 2)
+  assert.equal(f.inputs[1][0], f.id)
+  assert.match(f.inputs[1][2], /自动续接/)
+  assert.doesNotMatch(f.inputs[1][2], /partially finished/)
+  assert.equal(f.open(f.scope).data().profileLabel, 'b')
+  assert.deepEqual(f.row(f.other), before)
+  assert.equal(config(), defaults)
+  assert.equal(read(f.prefs), prefs)
+  assert.equal(f.provider(), original)
+  assert.equal(f.events.filter(e => e.callId === 'done').length, 1)
+  f.start()
+  assert.equal(f.events.at(-1).source, 'injected')
+  f.end({ kind: 'completed' })
+  await tick()
+  assert.equal(f.inputs.length, 2)
+  assert.equal(f.session.status, 'idle')
+})
+
+test('a failed continuation advances to the next channel, then pauses the active goal once', async t => {
+  const f = await failoverFixture(t)
+  let pauses = 0
+  const visited = []
+  for (const channel of ['a', 'b', 'c']) {
+    visited.push(f.current().provider)
+    assert.equal(f.panel.data().profileLabel, channel)
+    f.current().capabilities.goals = { pause: async () => { pauses++ } }
+    f.current().emit({ type: 'goal.change', goal: { phase: 'active' } })
+    f.start()
+    f.end({ kind: 'error', message: 'unexpected status 503 Service Unavailable' })
+    await tick()
+  }
+  assert.equal(new Set(visited).size, 3)
+  assert.equal(f.inputs.length, 2)
+  assert.equal(pauses, 1)
+  assert.match(f.panel.data().profileLabel, /已暂停/)
+  assert.equal(f.events.filter(e => e.text?.includes('任务已暂停')).length, 1)
+  assert.equal(f.session.status, 'idle')
+})
+
+test('manual stop, context errors, child turns, tool errors and disabled recovery do not switch', async t => {
+  const f = await failoverFixture(t)
+  const original = f.current()
+  f.start()
+  original.emit({ type: 'turn.end', parentCallId: 'child', reason: { kind: 'error', message: 'HTTP 429' } })
+  original.emit({ type: 'tool.result', isError: true, errorText: 'HTTP 503' })
+  f.end({ kind: 'completed' })
+  f.start()
+  f.end({ kind: 'error', category: 'context-window-exceeded', message: 'status 502' })
+  f.start()
+  await f.session.cancel('user')
+  f.end()
+  await tick()
+  f.panel.run('setFailover', { enabled: false })
+  f.start()
+  f.end()
+  await tick()
+  assert.equal(f.current(), original)
+  assert.equal(f.inputs.length, 0)
+})
+
+test('a rejected resume rolls back before trying another channel, ambiguous sends stop', async t => {
+  const f = await failoverFixture(t)
+  f.state.wrongProvider = true
+  f.state.onSubmit = async () => { throw new Error('unknown delivery') }
+  f.start()
+  f.end()
+  await tick()
+  assert.equal(f.inputs.length, 1)
+  assert.match(f.panel.data().profileLabel, /暂停.*c/)
+  assert.equal(f.current().provider, f.row(f.id).model_provider)
+})
+
+test('user input during automatic resume supersedes the synthetic followup', async t => {
+  const f = await failoverFixture(t)
+  const gate = Promise.withResolvers()
+  f.state.onResume = () => gate.promise
+  f.start()
+  f.end()
+  await tick()
+  const send = f.session.submit({ text: 'new intent' })
+  gate.resolve()
+  await send
+  assert.deepEqual(f.inputs, [[f.id, f.current().provider, 'new intent']])
+})
+
+test('unrelated history cannot authorize resuming the wrong task', async t => {
+  const f = await failoverFixture(t)
+  f.start()
+  f.state.history = [{ type: 'user.message', id: 'earlier-task' }]
+  f.end()
+  await tick()
+  assert.equal(f.inputs.length, 0)
+  assert.match(f.events.at(-1).text, /原任务.*已暂停/)
+  assert.equal(f.session.status, 'idle')
+})
+
+test('disabling recovery while a provider is opening prevents a followup', async t => {
+  const f = await failoverFixture(t)
+  const gate = Promise.withResolvers()
+  f.state.onResume = () => gate.promise
+  f.start()
+  f.end()
+  await tick()
+  f.panel.run('setFailover', { enabled: false })
+  gate.resolve()
+  await tick()
+  assert.equal(f.inputs.length, 0)
+  assert.equal(f.session.status, 'idle')
+})
+
+test('a missing exact model pauses instead of using an alias, another key of the same channel or a stale default', async t => {
+  const f = await failoverFixture(t, ['a', 'a2', 'b'])
+  const file = path.join(path.dirname(f.config), 'providers/.models-cache.json')
+  const cache = JSON.parse(read(file))
+  cache.b.models = ['two-mini', 'Two', 'two-latest']
+  fs.writeFileSync(file, JSON.stringify(cache))
+  const original = f.current()
+  f.start()
+  f.end({ kind: 'error', category: 'response-stream-disconnected' })
+  await tick()
+  assert.equal(f.current(), original)
+  assert.equal(f.inputs.length, 0)
+  assert.match(f.events.at(-1).text, /没有其他可用的同模型渠道/)
+  assert.match(f.panel.data().failoverStatus, /0 个备用渠道/)
+})
+
+test('a second incident starts a new chain after a successful continuation', async t => {
+  const f = await failoverFixture(t, ['a', 'b'])
+  f.start()
+  f.end()
+  await tick()
+  f.start()
+  f.end({ kind: 'completed' })
+  await f.session.submit({ clientMessageId: 'another', text: 'a new request' })
+  f.start()
+  f.end({ kind: 'error', category: 'unauthorized' })
+  await tick()
+  assert.equal(f.panel.data().profileLabel, 'a')
+  assert.equal(f.inputs.length, 3)
 })
